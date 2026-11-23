@@ -12,15 +12,15 @@ use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+pub use common::{BuildFailure, BuildOutcome, BuildSuccess};
 use common::{JobSpec, render};
-use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
 use crate::cache::{self, CacheConfig};
-use crate::nixjson::{self, ClosureEntry};
+use crate::nixjson;
 
 /// Receives build log lines as they appear (later: forwarded to the dispatcher).
 pub type LogTx = UnboundedSender<String>;
@@ -49,35 +49,6 @@ impl Default for RunOptions {
             cache: None,
         }
     }
-}
-
-#[derive(Debug, Serialize)]
-pub struct BuildSuccess {
-    pub job_id: String,
-    pub out_path: String,
-    pub drv_path: Option<String>,
-    pub closure: Vec<ClosureEntry>,
-    pub closure_nar_size: u64,
-    pub build_secs: f64,
-    /// Cache this result was pushed to, if any.
-    pub pushed_to: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BuildFailure {
-    pub job_id: String,
-    pub exit_code: Option<i32>,
-    pub timed_out: bool,
-    pub drv_path: Option<String>,
-    pub log_tail: Vec<String>,
-    pub build_secs: f64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum BuildOutcome {
-    Succeeded(BuildSuccess),
-    Failed(BuildFailure),
 }
 
 /// Per-job work directory, removed on drop unless `keep`.
@@ -225,12 +196,21 @@ pub async fn run_job(
     opts: &RunOptions,
     log: Option<LogTx>,
 ) -> Result<BuildOutcome> {
+    run_job_as(new_job_id(&spec.name), spec, opts, log).await
+}
+
+/// Like `run_job`, with a caller-chosen id (the dispatcher's job id, from Phase 6.4 on).
+pub async fn run_job_as(
+    job_id: String,
+    spec: &JobSpec,
+    opts: &RunOptions,
+    log: Option<LogTx>,
+) -> Result<BuildOutcome> {
     let rendered = render(spec)?; // validates first
     if opts.require_sandbox {
         preflight_sandbox(opts).await?;
     }
 
-    let job_id = new_job_id(&spec.name);
     let work = WorkDir::create(opts.work_root.join(&job_id), opts.keep_workdir)?;
     rendered.write_to(&work.path)?;
     let default_nix = work.path.join("default.nix");

@@ -6,15 +6,10 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, anyhow};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ClosureEntry {
-    pub path: String,
-    pub nar_size: Option<u64>,
-    pub references: Vec<String>,
-}
+pub use common::ClosureEntry;
 
 #[derive(Deserialize)]
 struct BuildEntry {
