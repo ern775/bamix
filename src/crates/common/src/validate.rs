@@ -47,7 +47,8 @@ fn is_git_rev(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn check_url(url: &str) -> Result<()> {
+/// Source URLs must be plain `https://` (no ssh, git, file or local paths).
+pub fn check_https_url(url: &str) -> Result<()> {
     if url.len() > MAX_URL_LEN {
         bail!("url too long ({} bytes)", url.len());
     }
@@ -139,7 +140,7 @@ impl JobSpec {
 
         match &self.src {
             Source::Git { url, rev, hash } => {
-                check_url(url)?;
+                check_https_url(url)?;
                 if !is_git_rev(rev) {
                     bail!("git rev must be a full hex commit hash");
                 }
@@ -148,7 +149,7 @@ impl JobSpec {
                 }
             }
             Source::Tarball { url, hash } => {
-                check_url(url)?;
+                check_https_url(url)?;
                 if !is_source_hash(hash) {
                     bail!("invalid source hash: {hash:?}");
                 }

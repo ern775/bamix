@@ -65,6 +65,11 @@ impl JobSpec {
         serde_saphyr::from_str(text).context("failed to parse job spec YAML")
     }
 
+    /// Serialize to YAML (round-trips through `from_yaml`).
+    pub fn to_yaml(&self) -> Result<String> {
+        serde_saphyr::to_string(self).context("failed to serialize job spec")
+    }
+
     pub fn from_path(path: &std::path::Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;

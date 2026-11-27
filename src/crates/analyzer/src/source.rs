@@ -1,0 +1,439 @@
+//! Fetching and hashing a git source: resolve a ref to a commit, check it out, and compute
+//! the hash that `fetchgit` will expect (NAR hash of the tree without `.git`).
+//!
+//! Only `https://` remotes are used unless `GitOptions::allow_local` is set (tests).
+
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+#[derive(Debug, Clone, Default)]
+pub struct GitOptions {
+    /// Also permit local `file://`/path remotes. For tests only.
+    pub allow_local: bool,
+}
+
+fn git(opts: &GitOptions) -> Command {
+    let mut c = Command::new("git");
+    c.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "true")
+        .args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.https.allow=always",
+        ]);
+    if opts.allow_local {
+        c.args(["-c", "protocol.file.allow=always"]);
+    }
+    c
+}
+
+fn run(cmd: &mut Command, what: &str) -> Result<String> {
+    let out = cmd
+        .output()
+        .with_context(|| format!("failed to run {what} (is it installed?)"))?;
+    if !out.status.success() {
+        bail!(
+            "{what} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn is_full_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn check_remote(url: &str) -> Result<()> {
+    if url.starts_with('-') {
+        bail!("refusing remote that looks like an option: {url:?}");
+    }
+    Ok(())
+}
+
+/// Resolve `reference` (branch, tag, or full commit hash; default: the remote's HEAD).
+pub fn resolve_rev(opts: &GitOptions, url: &str, reference: Option<&str>) -> Result<String> {
+    check_remote(url)?;
+    if let Some(r) = reference {
+        if is_full_sha(r) {
+            return Ok(r.to_ascii_lowercase());
+        }
+        if r.starts_with('-') {
+            bail!("invalid ref {r:?}");
+        }
+    }
+    let patterns: Vec<String> = match reference {
+        None => vec!["HEAD".into()],
+        Some(r) => vec![
+            format!("refs/heads/{r}"),
+            format!("refs/tags/{r}"),
+            format!("refs/tags/{r}^{{}}"),
+        ],
+    };
+    let out = run(
+        git(opts).arg("ls-remote").arg(url).args(&patterns),
+        "git ls-remote",
+    )?;
+    let find = |name: &str| {
+        out.lines().find_map(|l| {
+            let (sha, r) = l.split_once('\t')?;
+            (r == name && is_full_sha(sha)).then(|| sha.to_string())
+        })
+    };
+    let found = match reference {
+        None => find("HEAD"),
+        // peeled tag first: for annotated tags the plain ref is the tag object, not the commit
+        Some(r) => find(&format!("refs/tags/{r}^{{}}"))
+            .or_else(|| find(&format!("refs/heads/{r}")))
+            .or_else(|| find(&format!("refs/tags/{r}"))),
+    };
+    found.with_context(|| match reference {
+        Some(r) => format!(
+            "ref {r:?} not found in {url} (branches and tags only; pass a full commit hash for anything else)"
+        ),
+        None => format!("could not resolve HEAD of {url}"),
+    })
+}
+
+/// Check out `rev` of `url` into `dest` (an empty or new directory).
+pub fn fetch_checkout(opts: &GitOptions, url: &str, rev: &str, dest: &Path) -> Result<()> {
+    check_remote(url)?;
+    if !is_full_sha(rev) {
+        bail!("rev must be a full commit hash, got {rev:?}");
+    }
+    std::fs::create_dir_all(dest)?;
+    let d = dest.to_string_lossy().into_owned();
+    run(git(opts).args(["init", "-q", &d]), "git init")?;
+    run(
+        git(opts)
+            .args(["-C", &d, "remote", "add", "origin"])
+            .arg(url),
+        "git remote add",
+    )?;
+
+    // Shallow fetch by hash works on GitHub and most forges; fall back to a full fetch.
+    let shallow = run(
+        git(opts).args(["-C", &d, "fetch", "-q", "--depth", "1", "origin", rev]),
+        "git fetch",
+    );
+    if shallow.is_err() {
+        run(
+            git(opts).args([
+                "-C",
+                &d,
+                "fetch",
+                "-q",
+                "origin",
+                "+refs/heads/*:refs/remotes/origin/*",
+                "+refs/tags/*:refs/tags/*",
+            ]),
+            "git fetch (full)",
+        )?;
+    }
+    run(
+        git(opts).args(["-C", &d, "checkout", "-q", "--detach", rev]),
+        "git checkout",
+    )?;
+    let head = run(
+        git(opts).args(["-C", &d, "rev-parse", "HEAD"]),
+        "git rev-parse",
+    )?;
+    if head.trim() != rev.to_ascii_lowercase() {
+        bail!("checked out {} but expected {rev}", head.trim());
+    }
+    Ok(())
+}
+
+pub fn has_submodules(dir: &Path) -> bool {
+    dir.join(".gitmodules").is_file()
+}
+
+/// Remove `.git`, then NAR-hash the tree with `nix hash path`. This is the value
+/// `fetchgit` verifies for a plain checkout (no submodules, no LFS).
+pub fn hash_checkout(dir: &Path) -> Result<String> {
+    let dot_git = dir.join(".git");
+    if dot_git.exists() {
+        std::fs::remove_dir_all(&dot_git).context("removing .git before hashing")?;
+    }
+    let out = run(
+        Command::new("nix")
+            .args([
+                "--extra-experimental-features",
+                "nix-command",
+                "hash",
+                "path",
+                "--type",
+                "sha256",
+            ])
+            .arg(dir),
+        "nix hash path",
+    )?;
+    normalize_to_sri(out.trim())
+}
+
+// ---------------------------------------------------------------------------------------
+// Hash formats: Nix versions print different encodings; Nix fetchers want SRI.
+// ---------------------------------------------------------------------------------------
+
+const NIX32: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |a, (i, b)| a | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn nix32_decode(s: &str) -> Result<Vec<u8>> {
+    let len = s.len();
+    let size = len * 5 / 8;
+    let mut out = vec![0u8; size];
+    for (idx, ch) in s.chars().enumerate() {
+        let digit = NIX32
+            .find(ch)
+            .with_context(|| format!("invalid nix32 character {ch:?}"))? as u32;
+        let n = len - idx - 1;
+        let b = n * 5;
+        let (i, j) = (b / 8, b % 8);
+        out[i] |= (digit << j) as u8;
+        let hi = (digit >> (8 - j)) as u8;
+        if i + 1 < size {
+            out[i + 1] |= hi;
+        } else if hi != 0 {
+            bail!("nix32 value out of range");
+        }
+    }
+    Ok(out)
+}
+
+/// Accepts SRI (`sha256-…`), nix32 (52 chars) or hex (64 chars); returns SRI.
+pub fn normalize_to_sri(s: &str) -> Result<String> {
+    let s = s.trim();
+    if let Some(b64) = s.strip_prefix("sha256-") {
+        if b64.len() == 44 {
+            return Ok(s.to_string());
+        }
+    } else if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+        let bytes: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16))
+            .collect::<Result<_, _>>()?;
+        return Ok(format!("sha256-{}", base64(&bytes)));
+    } else if s.len() == 52 {
+        return Ok(format!("sha256-{}", base64(&nix32_decode(s)?)));
+    }
+    bail!("unrecognised hash format from nix: {s:?}")
+}
+
+/// `https://github.com/ern775/test-repo.git` -> `test-repo`, made safe for a job name.
+pub fn repo_name(url: &str) -> String {
+    // only the path says what the project is called, never the host
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    let path = rest.split_once('/').map_or("", |(_, p)| p);
+    let last = path.rsplit('/').find(|seg| !seg.is_empty()).unwrap_or("");
+    let last = last.strip_suffix(".git").unwrap_or(last);
+    let cleaned: String = last
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned: String = cleaned
+        .trim_start_matches(['-', '.'])
+        .chars()
+        .take(100)
+        .collect();
+    if cleaned.is_empty() {
+        "project".into()
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const EMPTY_NIX32: &str = "0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73";
+    const EMPTY_SRI: &str = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+
+    #[test]
+    fn hash_formats_normalize_to_sri() {
+        assert_eq!(normalize_to_sri(EMPTY_HEX).unwrap(), EMPTY_SRI);
+        assert_eq!(normalize_to_sri(EMPTY_NIX32).unwrap(), EMPTY_SRI);
+        assert_eq!(normalize_to_sri(EMPTY_SRI).unwrap(), EMPTY_SRI);
+        assert_eq!(
+            normalize_to_sri(&format!("{EMPTY_NIX32}\n")).unwrap(),
+            EMPTY_SRI
+        );
+        assert!(normalize_to_sri("sha256-short").is_err());
+        assert!(normalize_to_sri("hello").is_err());
+        assert!(
+            normalize_to_sri(&"e".repeat(52)).is_err(),
+            "'e' is not in the nix32 alphabet"
+        );
+    }
+
+    #[test]
+    fn names_from_urls() {
+        assert_eq!(
+            repo_name("https://github.com/ern775/test-repo"),
+            "test-repo"
+        );
+        assert_eq!(repo_name("https://github.com/lz4/lz4.git"), "lz4");
+        assert_eq!(repo_name("https://example.com/a/b/"), "b");
+        assert_eq!(repo_name("https://example.com/we ird$name"), "we-ird-name");
+        assert_eq!(repo_name("https://example.com/.hidden"), "hidden");
+        assert_eq!(repo_name("https://"), "project");
+        assert_eq!(repo_name("https://github.com"), "project");
+    }
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?} failed");
+    }
+
+    /// A local origin with one commit on `main`, an annotated tag `v1` and a later commit.
+    fn origin() -> (tempfile::TempDir, String, String) {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        sh(d, &["init", "-q", "-b", "main", "."]);
+        std::fs::write(d.join("Makefile"), "all:\n").unwrap();
+        sh(d, &["add", "."]);
+        sh(d, &["commit", "-q", "-m", "one"]);
+        sh(d, &["tag", "-a", "v1", "-m", "v1"]);
+        let first = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(d)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        std::fs::write(d.join("second.txt"), "2").unwrap();
+        sh(d, &["add", "."]);
+        sh(d, &["commit", "-q", "-m", "two"]);
+        let second = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(d)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        (t, first, second)
+    }
+
+    fn opts() -> GitOptions {
+        GitOptions { allow_local: true }
+    }
+
+    #[test]
+    fn resolves_head_branch_tag_and_sha() {
+        let (t, first, second) = origin();
+        let url = format!("file://{}", t.path().display());
+        assert_eq!(resolve_rev(&opts(), &url, None).unwrap(), second);
+        assert_eq!(resolve_rev(&opts(), &url, Some("main")).unwrap(), second);
+        assert_eq!(
+            resolve_rev(&opts(), &url, Some("v1")).unwrap(),
+            first,
+            "annotated tag must peel to its commit"
+        );
+        assert_eq!(
+            resolve_rev(&opts(), &url, Some(&first.to_uppercase())).unwrap(),
+            first
+        );
+        assert!(resolve_rev(&opts(), &url, Some("nope")).is_err());
+        assert!(resolve_rev(&opts(), "-oops", None).is_err());
+    }
+
+    #[test]
+    fn non_https_is_refused_by_default() {
+        let (t, _, _) = origin();
+        let url = format!("file://{}", t.path().display());
+        assert!(resolve_rev(&GitOptions::default(), &url, None).is_err());
+    }
+
+    #[test]
+    fn checks_out_the_requested_commit() {
+        let (t, first, second) = origin();
+        let url = format!("file://{}", t.path().display());
+        let dest = tempfile::tempdir().unwrap();
+        fetch_checkout(&opts(), &url, &first, dest.path()).unwrap();
+        assert!(dest.path().join("Makefile").exists());
+        assert!(!dest.path().join("second.txt").exists());
+        let dest2 = tempfile::tempdir().unwrap();
+        fetch_checkout(&opts(), &url, &second, dest2.path()).unwrap();
+        assert!(dest2.path().join("second.txt").exists());
+        assert!(fetch_checkout(&opts(), &url, "abc", dest2.path()).is_err());
+    }
+
+    fn have_nix() -> bool {
+        Command::new("nix")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn hash_ignores_dot_git_and_changes_with_content() {
+        if !have_nix() {
+            eprintln!("skipped: nix not installed");
+            return;
+        }
+        let (t, first, second) = origin();
+        let url = format!("file://{}", t.path().display());
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        fetch_checkout(&opts(), &url, &first, a.path()).unwrap();
+        fetch_checkout(&opts(), &url, &second, b.path()).unwrap();
+        let ha = hash_checkout(a.path()).unwrap();
+        let hb = hash_checkout(b.path()).unwrap();
+        assert!(ha.starts_with("sha256-") && ha.len() == 51);
+        assert_ne!(ha, hb);
+        assert!(!a.path().join(".git").exists());
+        // same content again (different directory) gives the same hash
+        let c = tempfile::tempdir().unwrap();
+        fetch_checkout(&opts(), &url, &first, c.path()).unwrap();
+        assert_eq!(hash_checkout(c.path()).unwrap(), ha);
+    }
+}

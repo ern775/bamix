@@ -12,6 +12,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "analyzer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "common",
+ "serde",
+ "serde-saphyr",
+ "tempfile",
+]
+
+[[package]]
 name = "annotate-snippets"
 version = "0.12.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -159,6 +170,19 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
+
+[[package]]
+name = "cli"
+version = "0.1.0"
+dependencies = [
+ "analyzer",
+ "anyhow",
+ "clap",
+ "common",
+ "tempfile",
+ "tokio",
+ "worker",
+]
 
 [[package]]
 name = "colorchoice"

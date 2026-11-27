@@ -1,0 +1,302 @@
+use std::fs;
+
+use super::*;
+
+fn repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let t = tempfile::tempdir().unwrap();
+    for (name, body) in files {
+        let p = t.path().join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+    t
+}
+
+fn analyze(files: &[(&str, &str)]) -> Result<Analysis> {
+    let t = repo(files);
+    analyze_dir(t.path())
+}
+
+#[test]
+fn makefile_with_prefix_and_install() {
+    let a = analyze(&[("Makefile", "PREFIX ?= /usr/local\nall:\n\tcc -o app main.c\ninstall: all\n\tinstall app $(PREFIX)/bin\n")]).unwrap();
+    assert_eq!(a.provider, "makefile");
+    assert!(a.plan.build.contains("make -j\"${NIX_BUILD_CORES:-1}\""));
+    assert_eq!(a.plan.install, "make install PREFIX=\"$PREFIX\"\n");
+    assert!(a.plan.native_build_inputs.is_empty());
+    assert!(a.notes.is_empty(), "{:?}", a.notes);
+}
+
+#[test]
+fn makefile_lowercase_prefix_and_lua_style_install_top() {
+    let a = analyze(&[(
+        "Makefile",
+        "prefix = /usr\nINSTALL_TOP= /usr/local\ninstall:\n\ttrue\n",
+    )])
+    .unwrap();
+    assert_eq!(
+        a.plan.install,
+        "make install PREFIX=\"$PREFIX\" prefix=\"$PREFIX\" INSTALL_TOP=\"$PREFIX\"\n"
+    );
+}
+
+#[test]
+fn makefile_install_without_known_variable_adds_note() {
+    let a = analyze(&[("Makefile", "install:\n\tcp x /usr/bin\n")]).unwrap();
+    assert!(
+        a.notes
+            .iter()
+            .any(|n| n.contains("does not mention PREFIX"))
+    );
+}
+
+#[test]
+fn makefile_without_install_copies_executables() {
+    let a = analyze(&[("Makefile", "all:\n\tcc -o kilo kilo.c\n")]).unwrap();
+    assert!(
+        a.plan
+            .install
+            .contains("find . -maxdepth 1 -type f -perm -u+x")
+    );
+    assert!(a.notes.iter().any(|n| n.contains("no install target")));
+}
+
+#[test]
+fn makefile_target_detection_ignores_variables_and_phony() {
+    let a = analyze(&[(
+        "Makefile",
+        ".PHONY: install\ninstall_dir := /x\nall:\n\ttrue\n",
+    )])
+    .unwrap();
+    assert!(a.notes.iter().any(|n| n.contains("no install target")));
+}
+
+#[test]
+fn cmake_plan_and_hints() {
+    let a = analyze(&[(
+        "CMakeLists.txt",
+        "find_package(ZLIB REQUIRED)\nfind_package(OpenSSL)\n",
+    )])
+    .unwrap();
+    assert_eq!(a.provider, "cmake");
+    assert_eq!(a.plan.native_build_inputs, vec!["cmake"]);
+    assert!(
+        a.plan
+            .configure
+            .contains("-DCMAKE_INSTALL_PREFIX=\"$PREFIX\"")
+    );
+    assert!(a.plan.configure.contains("bamix-build"));
+    let attrs: Vec<&str> = a.hints.iter().map(|h| h.attr.as_str()).collect();
+    assert_eq!(attrs, vec!["zlib", "openssl"]);
+    assert!(
+        a.plan.build_inputs.is_empty(),
+        "hints are suggestions, not applied"
+    );
+}
+
+#[test]
+fn meson_plan() {
+    let a = analyze(&[("meson.build", "project('x', 'c')\n")]).unwrap();
+    assert_eq!(a.provider, "meson");
+    assert_eq!(a.plan.native_build_inputs, vec!["meson", "ninja"]);
+    assert!(a.plan.install.starts_with("meson install"));
+}
+
+#[test]
+fn autotools_with_and_without_generated_configure() {
+    let a = analyze(&[("configure", "#!/bin/sh\n"), ("Makefile.in", "")]).unwrap();
+    assert_eq!(a.provider, "autotools");
+    assert!(a.plan.native_build_inputs.is_empty());
+    assert!(
+        a.plan
+            .configure
+            .contains("./configure --prefix=\"$PREFIX\"")
+    );
+    assert!(!a.plan.configure.contains("autoreconf"));
+
+    let b = analyze(&[("configure.ac", "PKG_PROG_PKG_CONFIG\n")]).unwrap();
+    assert!(b.plan.configure.contains("autoreconf -fi"));
+    assert!(b.plan.native_build_inputs.contains(&"autoconf".to_string()));
+    assert!(
+        b.hints.iter().all(|h| h.attr != "pkg-config"),
+        "already in the plan"
+    );
+    assert!(b.notes.iter().any(|n| n.contains("autoreconf")));
+}
+
+#[test]
+fn priority_and_ambiguity_note() {
+    let a = analyze(&[("CMakeLists.txt", ""), ("Makefile", "install:\n")]).unwrap();
+    assert_eq!(a.provider, "cmake");
+    assert!(
+        a.notes
+            .iter()
+            .any(|n| n.contains("also found markers for: makefile"))
+    );
+}
+
+#[test]
+fn unsupported_ecosystems_fail_with_a_way_forward() {
+    for (marker, word) in [
+        ("Cargo.toml", "cargo"),
+        ("go.mod", "go"),
+        ("package.json", "node"),
+        ("pyproject.toml", "python"),
+    ] {
+        let err = analyze(&[(marker, ""), ("Makefile", "all:\n")])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(word) && err.contains("bamix.yaml"), "{err}");
+    }
+}
+
+#[test]
+fn nothing_detected_is_a_clear_error() {
+    let err = analyze(&[("README.md", "hi")]).unwrap_err().to_string();
+    assert!(
+        err.contains("no supported build system") && err.contains("--build"),
+        "{err}"
+    );
+}
+
+#[test]
+fn bamix_yaml_override_wins() {
+    let a = analyze(&[
+        ("CMakeLists.txt", ""),
+        (
+            "bamix.yaml",
+            "native_build_inputs: [scons]\nbuild: scons\ninstall: scons install\n",
+        ),
+    ])
+    .unwrap();
+    assert_eq!(a.provider, "bamix.yaml");
+    assert_eq!(a.plan.native_build_inputs, vec!["scons"]);
+    assert_eq!(a.plan.build, "scons");
+}
+
+#[test]
+fn bad_bamix_yaml_is_rejected() {
+    assert!(analyze(&[("bamix.yaml", "bogus: 1\nbuild: x\n")]).is_err());
+    assert!(
+        analyze(&[("bamix.yaml", "native_build_inputs: [x]\n")]).is_err(),
+        "must build or install something"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_build_files_are_not_followed() {
+    let t = tempfile::tempdir().unwrap();
+    let secret = t.path().join("outside.txt");
+    fs::write(&secret, "install:\nPREFIX=1\n").unwrap();
+    let repo = t.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    std::os::unix::fs::symlink(&secret, repo.join("Makefile")).unwrap();
+    let err = analyze_dir(&repo).unwrap_err().to_string();
+    assert!(err.contains("no supported build system"), "{err}");
+}
+
+// ---- spec assembly -----------------------------------------------------------------
+
+fn fetched(analysis: std::result::Result<Analysis, String>) -> Fetched {
+    Fetched {
+        url: "https://github.com/lz4/lz4".into(),
+        rev: "94171b0442a9ae8f1b9bfde58d05abcb377fbcbf".into(),
+        hash: "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".into(),
+        analysis,
+        notes: vec![],
+    }
+}
+
+fn cmake_analysis() -> std::result::Result<Analysis, String> {
+    analyze(&[(
+        "CMakeLists.txt",
+        "find_package(ZLIB)\npkg_check_modules(X x)\n",
+    )])
+    .map_err(|e| e.to_string())
+}
+
+#[test]
+fn spec_from_detection_validates_and_roundtrips() {
+    let spec = build_spec(&fetched(cmake_analysis()), &SpecOptions::default()).unwrap();
+    assert_eq!(spec.name, "lz4");
+    assert_eq!(spec.native_build_inputs, vec!["cmake"]);
+    assert!(spec.build_inputs.is_empty());
+    assert_eq!(spec.nixpkgs.rev, DEFAULT_NIXPKGS_REV);
+    JobSpec::from_yaml(&spec.to_yaml().unwrap())
+        .unwrap()
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn accept_hints_and_extras_merge_without_duplicates() {
+    let opts = SpecOptions {
+        accept_hints: true,
+        extra_libs: vec!["zlib".into(), "openssl".into()],
+        extra_native: vec!["cmake".into(), "ninja".into()],
+        ..SpecOptions::default()
+    };
+    let spec = build_spec(&fetched(cmake_analysis()), &opts).unwrap();
+    assert_eq!(
+        spec.native_build_inputs,
+        vec!["cmake", "pkg-config", "ninja"]
+    );
+    assert_eq!(spec.build_inputs, vec!["zlib", "openssl"]);
+}
+
+#[test]
+fn overrides_replace_plan_fields_and_env_is_added() {
+    let opts = SpecOptions {
+        build: Some("make all".into()),
+        install: Some("make install DESTDIR=$out".into()),
+        env: BTreeMap::from([("CFLAGS".to_string(), "-O2".to_string())]),
+        name: Some("custom".into()),
+        ..SpecOptions::default()
+    };
+    let spec = build_spec(&fetched(cmake_analysis()), &opts).unwrap();
+    assert_eq!(spec.name, "custom");
+    assert_eq!(spec.build, "make all");
+    assert_eq!(spec.env["CFLAGS"], "-O2");
+}
+
+#[test]
+fn failed_detection_is_rescued_only_by_both_manual_steps() {
+    let failed = || fetched(Err("no supported build system found".into()));
+    assert!(build_spec(&failed(), &SpecOptions::default()).is_err());
+    let only_build = SpecOptions {
+        build: Some("true".into()),
+        ..SpecOptions::default()
+    };
+    assert!(build_spec(&failed(), &only_build).is_err());
+    let both = SpecOptions {
+        build: Some("cc -o app main.c".into()),
+        install: Some("install -D app $out/bin/app".into()),
+        ..SpecOptions::default()
+    };
+    assert_eq!(
+        build_spec(&failed(), &both).unwrap().build,
+        "cc -o app main.c"
+    );
+}
+
+#[test]
+fn bad_inputs_are_rejected_by_validation() {
+    let opts = SpecOptions {
+        extra_libs: vec!["foo; rm -rf /".into()],
+        ..SpecOptions::default()
+    };
+    assert!(build_spec(&fetched(cmake_analysis()), &opts).is_err());
+}
+
+#[test]
+fn analyze_url_requires_https() {
+    let err = analyze_url(
+        &GitOptions::default(),
+        "git@github.com:a/b.git",
+        None,
+        &SpecOptions::default(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("https://"));
+}

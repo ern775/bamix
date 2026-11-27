@@ -13,6 +13,7 @@ pub use render::{RenderedJob, render};
 pub use spec::{JobSpec, NixpkgsPin, SCHEMA_VERSION, Source};
 pub use validate::{
     MAX_ENV_VALUE_BYTES, MAX_ENV_VARS, MAX_NAME_LEN, MAX_PACKAGES, MAX_SCRIPT_BYTES, MAX_URL_LEN,
+    check_https_url,
 };
 
 #[cfg(test)]
@@ -37,6 +38,24 @@ mod tests {
         assert_eq!(spec.native_build_inputs, vec!["gnumake"]);
         assert!(spec.build_inputs.is_empty() && spec.env.is_empty());
         assert!(matches!(spec.src, Source::Git { .. }));
+    }
+
+    #[test]
+    fn yaml_roundtrip_keeps_multiline_scripts() {
+        let mut s = hello();
+        s.configure = "patchShebangs .\n./configure --prefix=\"$PREFIX\"\n".into();
+        s.env.insert("CFLAGS".into(), "-O2".into());
+        let back = JobSpec::from_yaml(&s.to_yaml().unwrap()).unwrap();
+        assert_eq!(back.configure, s.configure);
+        assert_eq!(back.build, s.build);
+        assert_eq!(back.env, s.env);
+        back.validate().unwrap();
+    }
+
+    #[test]
+    fn https_url_check_is_public() {
+        check_https_url("https://github.com/a/b").unwrap();
+        assert!(check_https_url("file:///x").is_err());
     }
 
     #[test]

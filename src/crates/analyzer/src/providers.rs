@@ -1,0 +1,267 @@
+//! One provider per build system. Each looks at marker files in the repo root and, if it
+//! matches, produces a `BuildPlan`. Scripts run inside Nix's stdenv phases, where
+//! `$PREFIX` is the output path and `patchShebangs` is available.
+
+use anyhow::{Result, bail};
+
+use crate::files::RepoFiles;
+use crate::plan::BuildPlan;
+
+const JOBS: &str = "-j\"${NIX_BUILD_CORES:-1}\"";
+
+pub struct Planned {
+    pub plan: BuildPlan,
+    pub notes: Vec<String>,
+    /// Build files whose text is scanned for dependency hints.
+    pub hint_files: Vec<&'static str>,
+}
+
+pub trait Provider {
+    fn name(&self) -> &'static str;
+    fn detect(&self, f: &RepoFiles) -> bool;
+    fn plan(&self, f: &RepoFiles) -> Result<Planned>;
+}
+
+/// Priority order. First match wins; the others are reported as ambiguity notes.
+/// Language ecosystems that need vendored dependencies sit above Makefile because their
+/// Makefiles are usually thin wrappers around the network-hungry tool.
+pub fn all() -> Vec<Box<dyn Provider>> {
+    vec![
+        Box::new(Meson),
+        Box::new(CMake),
+        Box::new(Autotools),
+        Box::new(Unsupported {
+            name: "cargo",
+            markers: &["Cargo.toml"],
+            why: "Rust projects need their crates vendored with a fixed hash (not implemented yet)",
+        }),
+        Box::new(Unsupported {
+            name: "go",
+            markers: &["go.mod"],
+            why: "Go modules need a fixed-output vendor hash (not implemented yet)",
+        }),
+        Box::new(Unsupported {
+            name: "node",
+            markers: &["package.json"],
+            why: "npm dependencies need a fixed-output fetch (not implemented yet)",
+        }),
+        Box::new(Unsupported {
+            name: "python",
+            markers: &["pyproject.toml", "setup.py"],
+            why: "Python builds need dependency resolution (not implemented yet)",
+        }),
+        Box::new(Makefile),
+    ]
+}
+
+fn assigns_var(text: &str, name: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim_start();
+        let l = l.strip_prefix("export ").map(str::trim_start).unwrap_or(l);
+        let Some(rest) = l.strip_prefix(name) else {
+            return false;
+        };
+        let rest = rest.trim_start();
+        ["=", ":=", "?=", "+=", "::="]
+            .iter()
+            .any(|op| rest.starts_with(op))
+    })
+}
+
+fn has_target(text: &str, target: &str) -> bool {
+    text.lines().any(|l| {
+        l.strip_prefix(target)
+            .map(|rest| rest.trim_start().starts_with(':') && !rest.trim_start().starts_with(":="))
+            .unwrap_or(false)
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+
+struct Makefile;
+
+const MAKEFILE_NAMES: [&str; 3] = ["GNUmakefile", "makefile", "Makefile"];
+
+impl Provider for Makefile {
+    fn name(&self) -> &'static str {
+        "makefile"
+    }
+
+    fn detect(&self, f: &RepoFiles) -> bool {
+        f.first_existing(&MAKEFILE_NAMES).is_some()
+    }
+
+    fn plan(&self, f: &RepoFiles) -> Result<Planned> {
+        let file = f.first_existing(&MAKEFILE_NAMES).expect("detected");
+        let text = f.read(file).unwrap_or_default();
+        let mut notes = Vec::new();
+
+        let install = if has_target(&text, "install") {
+            let mut args = vec![r#"PREFIX="$PREFIX""#.to_string()];
+            if assigns_var(&text, "prefix") {
+                args.push(r#"prefix="$PREFIX""#.into());
+            }
+            if assigns_var(&text, "INSTALL_TOP") {
+                args.push(r#"INSTALL_TOP="$PREFIX""#.into());
+            }
+            if !["PREFIX", "prefix", "INSTALL_TOP"]
+                .iter()
+                .any(|v| assigns_var(&text, v))
+            {
+                notes.push(format!(
+                    "{file} has an install target but does not mention PREFIX/prefix/INSTALL_TOP; \
+                     if files land in the wrong place, pass --install explicitly"
+                ));
+            }
+            format!("make install {}\n", args.join(" "))
+        } else {
+            notes.push(format!(
+                "{file} has no install target: the install step copies executable files from \
+                 the top directory into $out/bin (heuristic). Use --install to override"
+            ));
+            "mkdir -p \"$PREFIX/bin\"\n\
+             find . -maxdepth 1 -type f -perm -u+x ! -name '*.sh' -exec cp {} \"$PREFIX/bin/\" \\;\n"
+                .to_string()
+        };
+
+        Ok(Planned {
+            plan: BuildPlan {
+                build: format!("patchShebangs .\nmake {JOBS}\n"),
+                install,
+                ..BuildPlan::default()
+            },
+            notes,
+            hint_files: vec![file],
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+
+struct Autotools;
+
+impl Provider for Autotools {
+    fn name(&self) -> &'static str {
+        "autotools"
+    }
+
+    fn detect(&self, f: &RepoFiles) -> bool {
+        f.has("configure") || f.has("configure.ac") || f.has("configure.in")
+    }
+
+    fn plan(&self, f: &RepoFiles) -> Result<Planned> {
+        let mut plan = BuildPlan {
+            build: format!("make {JOBS}\n"),
+            install: "make install\n".into(),
+            ..BuildPlan::default()
+        };
+        let mut notes = Vec::new();
+        if f.has("configure") {
+            plan.configure = "patchShebangs .\n./configure --prefix=\"$PREFIX\"\n".into();
+        } else {
+            plan.native_build_inputs = ["autoconf", "automake", "libtool", "pkg-config"]
+                .map(String::from)
+                .to_vec();
+            plan.configure =
+                "patchShebangs .\nautoreconf -fi\n./configure --prefix=\"$PREFIX\"\n".into();
+            notes.push("no generated `configure` script; running autoreconf first".into());
+        }
+        Ok(Planned {
+            plan,
+            notes,
+            hint_files: vec!["configure.ac", "configure.in"],
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+
+struct CMake;
+
+impl Provider for CMake {
+    fn name(&self) -> &'static str {
+        "cmake"
+    }
+
+    fn detect(&self, f: &RepoFiles) -> bool {
+        f.has("CMakeLists.txt")
+    }
+
+    fn plan(&self, _f: &RepoFiles) -> Result<Planned> {
+        // An explicit configure script keeps cmake's setup hook from running its own
+        // configure phase in a different directory. `bamix-build` can't clash with a
+        // `build/` directory that the repo itself ships.
+        Ok(Planned {
+            plan: BuildPlan {
+                native_build_inputs: vec!["cmake".into()],
+                configure: "patchShebangs .\n\
+                            cmake -S . -B bamix-build -DCMAKE_BUILD_TYPE=Release \
+                            -DCMAKE_INSTALL_PREFIX=\"$PREFIX\"\n"
+                    .into(),
+                build: "cmake --build bamix-build --parallel \"${NIX_BUILD_CORES:-1}\"\n".into(),
+                install: "cmake --install bamix-build\n".into(),
+                ..BuildPlan::default()
+            },
+            notes: vec![],
+            hint_files: vec!["CMakeLists.txt"],
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+
+struct Meson;
+
+impl Provider for Meson {
+    fn name(&self) -> &'static str {
+        "meson"
+    }
+
+    fn detect(&self, f: &RepoFiles) -> bool {
+        f.has("meson.build")
+    }
+
+    fn plan(&self, _f: &RepoFiles) -> Result<Planned> {
+        Ok(Planned {
+            plan: BuildPlan {
+                native_build_inputs: vec!["meson".into(), "ninja".into()],
+                configure: "patchShebangs .\n\
+                            meson setup bamix-build --prefix=\"$PREFIX\" --buildtype=release\n"
+                    .into(),
+                build: "meson compile -C bamix-build -j \"${NIX_BUILD_CORES:-1}\"\n".into(),
+                install: "meson install -C bamix-build\n".into(),
+                ..BuildPlan::default()
+            },
+            notes: vec![],
+            hint_files: vec!["meson.build"],
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+
+struct Unsupported {
+    name: &'static str,
+    markers: &'static [&'static str],
+    why: &'static str,
+}
+
+impl Provider for Unsupported {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn detect(&self, f: &RepoFiles) -> bool {
+        self.markers.iter().any(|m| f.has(m))
+    }
+
+    fn plan(&self, _f: &RepoFiles) -> Result<Planned> {
+        bail!(
+            "detected a {} project ({}); {}. Commit a `bamix.yaml` with your own \
+             build/install steps, or pass --build and --install",
+            self.name,
+            self.markers.join(" / "),
+            self.why
+        )
+    }
+}

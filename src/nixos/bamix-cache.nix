@@ -1,6 +1,8 @@
 # Bamix binary cache machine (NixOS): harmonia + a locked-down push user.
 #
-# UNTESTED: written from the harmonia/NixOS docs, not evaluated. See docs/cache-setup.md.
+# The harmonia part is checked against the current nixpkgs module (option names, service
+# behaviour). The push path (forced-command ssh key + worker signature) is not tested yet.
+# See docs/cache-setup.md.
 #
 # Two separate keys are involved:
 #   - cache key  (secret stays on this machine): harmonia signs everything it serves with it;
@@ -17,18 +19,22 @@ let
 in
 {
   # --- serving -------------------------------------------------------------------------
-  # Option names changed recently. If evaluation says `services.harmonia.cache` does not
-  # exist, use `services.harmonia.enable = true;` instead (and `signKeyPaths` stays).
+  # Current nixpkgs names (the flat `services.harmonia.enable` / `.signKeyPaths` are renamed
+  # and only work with a warning). The service runs as a systemd DynamicUser and reads the
+  # key through LoadCredential, so the key file must stay root-owned (0600): do NOT chown it.
+  # It is socket-activated: harmonia.socket listens on port 5000 and the service starts on
+  # the first request.
   services.harmonia.cache.enable = true;
-  services.harmonia.signKeyPaths = [ "/var/lib/harmonia/cache-priv-key.pem" ];
+  services.harmonia.cache.signKeyPaths = [ "/var/lib/harmonia/cache-priv-key.pem" ];
 
-  # Plain HTTP on the LAN for now. TLS (reverse proxy) is a Phase 11 item.
-  networking.firewall.allowedTCPPorts = [ 5000 ];
+  # Plain HTTP, reachable only over Tailscale (the laptop's 100.x address). TLS (reverse
+  # proxy) is a Phase 11 item. Not on Tailscale? Use `networking.firewall.allowedTCPPorts`.
+  networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ 5000 ];
 
   # --- receiving pushes ----------------------------------------------------------------
   nix.settings.trusted-public-keys = [ workerPublicKey ];
 
-  services.openssh.enable = true;
+  services.openssh.enable = lib.mkDefault true; # keep whatever port you already use
 
   users.groups.bamix-push = { };
   users.users.bamix-push = {

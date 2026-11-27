@@ -1,0 +1,43 @@
+use std::collections::BTreeMap;
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+/// What to build and how. Also the format of a repo's own `bamix.yaml` override file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BuildPlan {
+    pub native_build_inputs: Vec<String>,
+    pub build_inputs: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub configure: String,
+    pub build: String,
+    pub check: String,
+    pub install: String,
+}
+
+impl BuildPlan {
+    pub fn ensure_useful(&self, origin: &str) -> Result<()> {
+        if self.build.trim().is_empty() && self.install.trim().is_empty() {
+            bail!("{origin} sets neither `build` nor `install`, so nothing would be built");
+        }
+        Ok(())
+    }
+}
+
+/// A dependency we guess from build files. Shown to the user, only added on request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepHint {
+    pub attr: String,
+    pub native: bool,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct Analysis {
+    /// Which provider (or `bamix.yaml`) produced the plan.
+    pub provider: String,
+    pub plan: BuildPlan,
+    pub notes: Vec<String>,
+    pub hints: Vec<DepHint>,
+}

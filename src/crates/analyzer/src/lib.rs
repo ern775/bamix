@@ -1,0 +1,228 @@
+//! Build-system analyzer: repository URL in, frozen `JobSpec` out (Phase 5).
+//!
+//! Runs at submit time, never at build time. The result is a plain spec the user can read,
+//! edit and commit; nothing here influences a build after the spec is frozen.
+
+mod files;
+mod hints;
+mod plan;
+mod providers;
+pub mod source;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use common::{JobSpec, NixpkgsPin, SCHEMA_VERSION, Source, check_https_url};
+
+pub use files::RepoFiles;
+pub use plan::{Analysis, BuildPlan, DepHint};
+pub use providers::{Provider, all as all_providers};
+pub use source::GitOptions;
+
+/// nixpkgs pin used unless the caller supplies one. Known to build with the public cache.
+pub const DEFAULT_NIXPKGS_REV: &str = "f4a03c008967841f2a0b3cb7c436fc6fc31671f6";
+pub const DEFAULT_NIXPKGS_SHA256: &str = "0x9zk8y0n31hll1alqppw83lz6n0azf4ssja214lw962zgc6f9nf";
+
+pub fn default_nixpkgs() -> NixpkgsPin {
+    NixpkgsPin {
+        rev: DEFAULT_NIXPKGS_REV.into(),
+        sha256: DEFAULT_NIXPKGS_SHA256.into(),
+    }
+}
+
+/// Decide how to build the checkout at `root`.
+///
+/// 1. A `bamix.yaml` in the repo wins outright.
+/// 2. Otherwise the first matching provider (see `providers::all` for the order); other
+///    matches are listed in the notes so ambiguity is visible.
+pub fn analyze_dir(root: &Path) -> Result<Analysis> {
+    let f = RepoFiles::new(root);
+
+    if let Some(text) = f.read("bamix.yaml") {
+        let plan: BuildPlan =
+            serde_saphyr::from_str(&text).context("repo's bamix.yaml is invalid")?;
+        plan.ensure_useful("bamix.yaml")?;
+        return Ok(Analysis {
+            provider: "bamix.yaml".into(),
+            plan,
+            notes: vec!["using the repository's own bamix.yaml; detection skipped".into()],
+            hints: vec![],
+        });
+    }
+
+    let providers = providers::all();
+    let matching: Vec<&Box<dyn Provider>> = providers.iter().filter(|p| p.detect(&f)).collect();
+    let Some(first) = matching.first() else {
+        let names: Vec<&str> = providers.iter().map(|p| p.name()).collect();
+        bail!(
+            "no supported build system found (looked for: {}). Commit a `bamix.yaml` with \
+             build/install steps, or pass --build and --install",
+            names.join(", ")
+        );
+    };
+
+    let planned = first.plan(&f)?;
+    let mut notes = planned.notes;
+    if matching.len() > 1 {
+        let others: Vec<&str> = matching[1..].iter().map(|p| p.name()).collect();
+        notes.push(format!(
+            "also found markers for: {}; used {} (highest priority)",
+            others.join(", "),
+            first.name()
+        ));
+    }
+    let texts: Vec<String> = planned
+        .hint_files
+        .iter()
+        .filter_map(|n| f.read(n))
+        .collect();
+    let mut hints = hints::scan(&texts);
+    // anything the plan already includes is not a suggestion
+    hints.retain(|h| {
+        !planned.plan.native_build_inputs.contains(&h.attr)
+            && !planned.plan.build_inputs.contains(&h.attr)
+    });
+
+    Ok(Analysis {
+        provider: first.name().into(),
+        plan: planned.plan,
+        notes,
+        hints,
+    })
+}
+
+/// Result of fetching and looking at a repository.
+#[derive(Debug)]
+pub struct Fetched {
+    pub url: String,
+    pub rev: String,
+    /// SRI hash that `fetchgit` will verify.
+    pub hash: String,
+    /// `Err` holds the reason detection failed; manual overrides can still rescue it.
+    pub analysis: std::result::Result<Analysis, String>,
+    pub notes: Vec<String>,
+}
+
+/// Resolve `reference`, check the commit out into a temp dir, analyze and hash it.
+pub fn fetch_and_analyze(opts: &GitOptions, url: &str, reference: Option<&str>) -> Result<Fetched> {
+    let rev = source::resolve_rev(opts, url, reference)?;
+    let tmp = tempfile::tempdir().context("cannot create temp dir")?;
+    source::fetch_checkout(opts, url, &rev, tmp.path())?;
+
+    let mut notes = Vec::new();
+    if source::has_submodules(tmp.path()) {
+        notes.push(
+            "repository uses git submodules; they are NOT fetched, so the build may fail".into(),
+        );
+    }
+    let analysis = analyze_dir(tmp.path()).map_err(|e| format!("{e:#}"));
+    let hash = source::hash_checkout(tmp.path())?;
+    Ok(Fetched {
+        url: url.into(),
+        rev,
+        hash,
+        analysis,
+        notes,
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SpecOptions {
+    pub name: Option<String>,
+    pub nixpkgs: Option<NixpkgsPin>,
+    pub extra_native: Vec<String>,
+    pub extra_libs: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub configure: Option<String>,
+    pub build: Option<String>,
+    pub check: Option<String>,
+    pub install: Option<String>,
+    /// Add every dependency hint to the spec.
+    pub accept_hints: bool,
+}
+
+fn push_unique(list: &mut Vec<String>, item: &str) {
+    if !list.iter().any(|x| x == item) {
+        list.push(item.to_string());
+    }
+}
+
+/// Freeze a `Fetched` result plus the user's overrides into a validated `JobSpec`.
+pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
+    let manual = opts.build.is_some() && opts.install.is_some();
+    let (mut plan, hints) = match &fetched.analysis {
+        Ok(a) => (a.plan.clone(), a.hints.clone()),
+        Err(_) if manual => (BuildPlan::default(), vec![]),
+        Err(why) => bail!("{why}"),
+    };
+
+    if opts.accept_hints {
+        for h in &hints {
+            let list = if h.native {
+                &mut plan.native_build_inputs
+            } else {
+                &mut plan.build_inputs
+            };
+            push_unique(list, &h.attr);
+        }
+    }
+    for n in &opts.extra_native {
+        push_unique(&mut plan.native_build_inputs, n);
+    }
+    for l in &opts.extra_libs {
+        push_unique(&mut plan.build_inputs, l);
+    }
+    plan.env.extend(opts.env.clone());
+    if let Some(s) = &opts.configure {
+        plan.configure = s.clone();
+    }
+    if let Some(s) = &opts.build {
+        plan.build = s.clone();
+    }
+    if let Some(s) = &opts.check {
+        plan.check = s.clone();
+    }
+    if let Some(s) = &opts.install {
+        plan.install = s.clone();
+    }
+
+    let spec = JobSpec {
+        schema_version: SCHEMA_VERSION,
+        name: opts
+            .name
+            .clone()
+            .unwrap_or_else(|| source::repo_name(&fetched.url)),
+        nixpkgs: opts.nixpkgs.clone().unwrap_or_else(default_nixpkgs),
+        src: Source::Git {
+            url: fetched.url.clone(),
+            rev: fetched.rev.clone(),
+            hash: fetched.hash.clone(),
+        },
+        native_build_inputs: plan.native_build_inputs,
+        build_inputs: plan.build_inputs,
+        env: plan.env,
+        configure: plan.configure,
+        build: plan.build,
+        check: plan.check,
+        install: plan.install,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// The whole pipeline for a public https repository.
+pub fn analyze_url(
+    git: &GitOptions,
+    url: &str,
+    reference: Option<&str>,
+    opts: &SpecOptions,
+) -> Result<(JobSpec, Fetched)> {
+    check_https_url(url)?;
+    let fetched = fetch_and_analyze(git, url, reference)?;
+    let spec = build_spec(&fetched, opts)?;
+    Ok((spec, fetched))
+}
+
+#[cfg(test)]
+mod tests;
