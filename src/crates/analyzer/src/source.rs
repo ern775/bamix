@@ -1,50 +1,116 @@
 //! Fetching and hashing a git source: resolve a ref to a commit, check it out, and compute
-//! the hash that `fetchgit` will expect (NAR hash of the tree without `.git`).
+//! the hash `fetchgit` will expect (the NAR hash of the tree without `.git`).
 //!
-//! Only `https://` remotes are used unless `GitOptions::allow_local` is set (tests).
+//! Git runs without the user's configuration. A global `core.autocrlf` or attributes file
+//! would change the checked-out bytes, and with them the hash.
 
-use std::path::Path;
-use std::process::Command;
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use common::is_git_rev;
 
-#[derive(Debug, Clone, Default)]
-pub struct GitOptions {
-    /// Also permit local `file://`/path remotes. For tests only.
+#[derive(Debug, Clone)]
+pub struct FetchOptions {
+    /// Also allow local `file://` remotes. Only meant for tests.
     pub allow_local: bool,
+    /// Limit for each git or nix command.
+    pub timeout: Duration,
+    /// nix binary used for `nix hash path`.
+    pub nix_bin: PathBuf,
 }
 
-fn git(opts: &GitOptions) -> Command {
+impl Default for FetchOptions {
+    fn default() -> Self {
+        Self {
+            allow_local: false,
+            timeout: Duration::from_secs(600),
+            nix_bin: "nix".into(),
+        }
+    }
+}
+
+/// Variables that would make git operate on some other repository.
+const GIT_REDIRECT_VARS: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+fn git(opts: &FetchOptions) -> Command {
     let mut c = Command::new("git");
     c.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "true")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args([
             "-c",
             "protocol.allow=never",
             "-c",
             "protocol.https.allow=always",
+            "-c",
+            "core.attributesFile=/dev/null",
         ]);
+    for var in GIT_REDIRECT_VARS {
+        c.env_remove(var);
+    }
     if opts.allow_local {
         c.args(["-c", "protocol.file.allow=always"]);
     }
     c
 }
 
-fn run(cmd: &mut Command, what: &str) -> Result<String> {
-    let out = cmd
-        .output()
-        .with_context(|| format!("failed to run {what} (is it installed?)"))?;
-    if !out.status.success() {
-        bail!(
-            "{what} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    })
 }
 
-pub fn is_full_sha(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit())
+/// Runs `cmd` in its own process group and returns its stdout. On timeout the whole group is
+/// killed, because git starts helper processes (`git-remote-https`) that would otherwise
+/// keep running.
+fn run(cmd: &mut Command, what: &str, timeout: Duration) -> Result<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to run {what} (is it installed?)"))?;
+    let pgid = i32::try_from(child.id()).context("process id out of range")?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().context("waiting for process failed")? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: plain syscall on the group id `process_group(0)` gave the child.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = child.wait();
+            bail!("{what} timed out after {}s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if !status.success() {
+        bail!("{what} failed: {}", String::from_utf8_lossy(&stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 fn check_remote(url: &str) -> Result<()> {
@@ -54,11 +120,11 @@ fn check_remote(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Resolve `reference` (branch, tag, or full commit hash; default: the remote's HEAD).
-pub fn resolve_rev(opts: &GitOptions, url: &str, reference: Option<&str>) -> Result<String> {
+/// Resolves `reference` (branch, tag or full commit hash; default: the remote's HEAD).
+pub fn resolve_rev(opts: &FetchOptions, url: &str, reference: Option<&str>) -> Result<String> {
     check_remote(url)?;
     if let Some(r) = reference {
-        if is_full_sha(r) {
+        if is_git_rev(r) {
             return Ok(r.to_ascii_lowercase());
         }
         if r.starts_with('-') {
@@ -76,16 +142,17 @@ pub fn resolve_rev(opts: &GitOptions, url: &str, reference: Option<&str>) -> Res
     let out = run(
         git(opts).arg("ls-remote").arg(url).args(&patterns),
         "git ls-remote",
+        opts.timeout,
     )?;
     let find = |name: &str| {
         out.lines().find_map(|l| {
             let (sha, r) = l.split_once('\t')?;
-            (r == name && is_full_sha(sha)).then(|| sha.to_string())
+            (r == name && is_git_rev(sha)).then(|| sha.to_string())
         })
     };
     let found = match reference {
         None => find("HEAD"),
-        // peeled tag first: for annotated tags the plain ref is the tag object, not the commit
+        // the peeled ref comes first: for an annotated tag the plain ref names the tag object
         Some(r) => find(&format!("refs/tags/{r}^{{}}"))
             .or_else(|| find(&format!("refs/heads/{r}")))
             .or_else(|| find(&format!("refs/tags/{r}"))),
@@ -98,26 +165,29 @@ pub fn resolve_rev(opts: &GitOptions, url: &str, reference: Option<&str>) -> Res
     })
 }
 
-/// Check out `rev` of `url` into `dest` (an empty or new directory).
-pub fn fetch_checkout(opts: &GitOptions, url: &str, rev: &str, dest: &Path) -> Result<()> {
+/// Checks out `rev` of `url` into `dest`, which must be empty or new.
+pub fn fetch_checkout(opts: &FetchOptions, url: &str, rev: &str, dest: &Path) -> Result<()> {
     check_remote(url)?;
-    if !is_full_sha(rev) {
+    if !is_git_rev(rev) {
         bail!("rev must be a full commit hash, got {rev:?}");
     }
     std::fs::create_dir_all(dest)?;
     let d = dest.to_string_lossy().into_owned();
-    run(git(opts).args(["init", "-q", &d]), "git init")?;
+    let t = opts.timeout;
+    run(git(opts).args(["init", "-q", &d]), "git init", t)?;
     run(
         git(opts)
             .args(["-C", &d, "remote", "add", "origin"])
             .arg(url),
         "git remote add",
+        t,
     )?;
 
-    // Shallow fetch by hash works on GitHub and most forges; fall back to a full fetch.
+    // Fetching a single commit by hash works on GitHub and most forges; otherwise fetch everything.
     let shallow = run(
         git(opts).args(["-C", &d, "fetch", "-q", "--depth", "1", "origin", rev]),
         "git fetch",
+        t,
     );
     if shallow.is_err() {
         run(
@@ -131,15 +201,18 @@ pub fn fetch_checkout(opts: &GitOptions, url: &str, rev: &str, dest: &Path) -> R
                 "+refs/tags/*:refs/tags/*",
             ]),
             "git fetch (full)",
+            t,
         )?;
     }
     run(
         git(opts).args(["-C", &d, "checkout", "-q", "--detach", rev]),
         "git checkout",
+        t,
     )?;
     let head = run(
         git(opts).args(["-C", &d, "rev-parse", "HEAD"]),
         "git rev-parse",
+        t,
     )?;
     if head.trim() != rev.to_ascii_lowercase() {
         bail!("checked out {} but expected {rev}", head.trim());
@@ -151,15 +224,15 @@ pub fn has_submodules(dir: &Path) -> bool {
     dir.join(".gitmodules").is_file()
 }
 
-/// Remove `.git`, then NAR-hash the tree with `nix hash path`. This is the value
-/// `fetchgit` verifies for a plain checkout (no submodules, no LFS).
-pub fn hash_checkout(dir: &Path) -> Result<String> {
+/// Removes `.git`, then hashes the tree with `nix hash path`. That is the value `fetchgit`
+/// verifies for a plain checkout (no submodules, no LFS).
+pub fn hash_checkout(opts: &FetchOptions, dir: &Path) -> Result<String> {
     let dot_git = dir.join(".git");
     if dot_git.exists() {
         std::fs::remove_dir_all(&dot_git).context("removing .git before hashing")?;
     }
     let out = run(
-        Command::new("nix")
+        Command::new(&opts.nix_bin)
             .args([
                 "--extra-experimental-features",
                 "nix-command",
@@ -170,14 +243,12 @@ pub fn hash_checkout(dir: &Path) -> Result<String> {
             ])
             .arg(dir),
         "nix hash path",
+        opts.timeout,
     )?;
     normalize_to_sri(out.trim())
 }
 
-// ---------------------------------------------------------------------------------------
-// Hash formats: Nix versions print different encodings; Nix fetchers want SRI.
-// ---------------------------------------------------------------------------------------
-
+// Nix versions print hashes in different encodings, but fetchers want SRI.
 const NIX32: &str = "0123456789abcdfghijklmnpqrsvwxyz";
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -362,8 +433,35 @@ mod tests {
         (t, first, second)
     }
 
-    fn opts() -> GitOptions {
-        GitOptions { allow_local: true }
+    #[test]
+    fn commands_time_out_and_take_their_children_with_them() {
+        let started = Instant::now();
+        let err = run(
+            Command::new("sh").args(["-c", "sleep 30 & wait"]),
+            "sleeper",
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn failed_commands_report_their_stderr() {
+        let err = run(
+            Command::new("sh").args(["-c", "echo nope >&2; exit 3"]),
+            "failing",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("failing failed: nope"), "{err}");
+    }
+
+    fn opts() -> FetchOptions {
+        FetchOptions {
+            allow_local: true,
+            ..FetchOptions::default()
+        }
     }
 
     #[test]
@@ -389,7 +487,7 @@ mod tests {
     fn non_https_is_refused_by_default() {
         let (t, _, _) = origin();
         let url = format!("file://{}", t.path().display());
-        assert!(resolve_rev(&GitOptions::default(), &url, None).is_err());
+        assert!(resolve_rev(&FetchOptions::default(), &url, None).is_err());
     }
 
     #[test]
@@ -426,14 +524,14 @@ mod tests {
         let b = tempfile::tempdir().unwrap();
         fetch_checkout(&opts(), &url, &first, a.path()).unwrap();
         fetch_checkout(&opts(), &url, &second, b.path()).unwrap();
-        let ha = hash_checkout(a.path()).unwrap();
-        let hb = hash_checkout(b.path()).unwrap();
+        let ha = hash_checkout(&opts(), a.path()).unwrap();
+        let hb = hash_checkout(&opts(), b.path()).unwrap();
         assert!(ha.starts_with("sha256-") && ha.len() == 51);
         assert_ne!(ha, hb);
         assert!(!a.path().join(".git").exists());
         // same content again (different directory) gives the same hash
         let c = tempfile::tempdir().unwrap();
         fetch_checkout(&opts(), &url, &first, c.path()).unwrap();
-        assert_eq!(hash_checkout(c.path()).unwrap(), ha);
+        assert_eq!(hash_checkout(&opts(), c.path()).unwrap(), ha);
     }
 }

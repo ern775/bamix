@@ -5,11 +5,11 @@
 mod run;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use analyzer::{GitOptions, SpecOptions};
+use analyzer::{FetchOptions, SpecOptions};
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use common::{JobSpec, NixpkgsPin};
@@ -39,6 +39,9 @@ enum Cmd {
         /// Write the YAML here instead of stdout
         #[arg(long)]
         out: Option<PathBuf>,
+        /// nix binary used to hash the source
+        #[arg(long, default_value = "nix")]
+        nix_bin: PathBuf,
     },
     /// Build a repository URL or a job.yaml on this machine.
     Build {
@@ -208,11 +211,18 @@ fn print_summary(spec: &JobSpec, fetched: Option<&analyzer::Fetched>) {
 }
 
 /// A URL is analyzed; anything else must be a job.yaml.
-fn load_spec(target: &str, args: &SpecArgs) -> Result<JobSpec> {
+fn fetch_options(nix_bin: &Path) -> FetchOptions {
+    FetchOptions {
+        nix_bin: nix_bin.to_path_buf(),
+        ..FetchOptions::default()
+    }
+}
+
+fn load_spec(target: &str, args: &SpecArgs, nix_bin: &Path) -> Result<JobSpec> {
     if target.starts_with("https://") {
         eprintln!("analyzing {target} ...");
         let (spec, fetched) = analyzer::analyze_url(
-            &GitOptions::default(),
+            &fetch_options(nix_bin),
             target,
             args.reference.as_deref(),
             &args.to_options()?,
@@ -292,9 +302,14 @@ fn report(outcome: &BuildOutcome) {
 
 async fn real_main() -> Result<ExitCode> {
     match Cli::parse().cmd {
-        Cmd::Analyze { url, spec, out } => {
+        Cmd::Analyze {
+            url,
+            spec,
+            out,
+            nix_bin,
+        } => {
             let (frozen, fetched) = analyzer::analyze_url(
-                &GitOptions::default(),
+                &fetch_options(&nix_bin),
                 &url,
                 spec.reference.as_deref(),
                 &spec.to_options()?,
@@ -315,7 +330,7 @@ async fn real_main() -> Result<ExitCode> {
             spec,
             build: b,
         } => {
-            let frozen = load_spec(&target, &spec)?;
+            let frozen = load_spec(&target, &spec, &b.nix_bin)?;
             let outcome = self::build(&frozen, &b).await?;
             report(&outcome);
             Ok(match outcome {
@@ -330,7 +345,7 @@ async fn real_main() -> Result<ExitCode> {
             bin,
             args,
         } => {
-            let frozen = load_spec(&target, &spec)?;
+            let frozen = load_spec(&target, &spec, &b.nix_bin)?;
             let outcome = self::build(&frozen, &b).await?;
             report(&outcome);
             let BuildOutcome::Succeeded(ok) = outcome else {

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 common = { path = "../common" }
 anyhow = "1.0.104"
+libc = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = "1"
 tempfile = "3"

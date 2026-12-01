@@ -18,7 +18,7 @@ use common::{JobSpec, NixpkgsPin, SCHEMA_VERSION, Source, check_https_url};
 pub use files::RepoFiles;
 pub use plan::{Analysis, BuildPlan, DepHint};
 pub use providers::{Provider, all as all_providers};
-pub use source::GitOptions;
+pub use source::FetchOptions;
 
 /// nixpkgs pin used unless the caller supplies one. Known to build with the public cache.
 pub const DEFAULT_NIXPKGS_REV: &str = "f4a03c008967841f2a0b3cb7c436fc6fc31671f6";
@@ -39,7 +39,7 @@ pub fn default_nixpkgs() -> NixpkgsPin {
 pub fn analyze_dir(root: &Path) -> Result<Analysis> {
     let f = RepoFiles::new(root);
 
-    if let Some(text) = f.read("bamix.yaml") {
+    if let Some(text) = f.read_override("bamix.yaml")? {
         let plan: BuildPlan =
             serde_saphyr::from_str(&text).context("repo's bamix.yaml is invalid")?;
         plan.ensure_useful("bamix.yaml")?;
@@ -105,7 +105,11 @@ pub struct Fetched {
 }
 
 /// Resolve `reference`, check the commit out into a temp dir, analyze and hash it.
-pub fn fetch_and_analyze(opts: &GitOptions, url: &str, reference: Option<&str>) -> Result<Fetched> {
+pub fn fetch_and_analyze(
+    opts: &FetchOptions,
+    url: &str,
+    reference: Option<&str>,
+) -> Result<Fetched> {
     let rev = source::resolve_rev(opts, url, reference)?;
     let tmp = tempfile::tempdir().context("cannot create temp dir")?;
     source::fetch_checkout(opts, url, &rev, tmp.path())?;
@@ -117,7 +121,7 @@ pub fn fetch_and_analyze(opts: &GitOptions, url: &str, reference: Option<&str>) 
         );
     }
     let analysis = analyze_dir(tmp.path()).map_err(|e| format!("{e:#}"));
-    let hash = source::hash_checkout(tmp.path())?;
+    let hash = source::hash_checkout(opts, tmp.path())?;
     Ok(Fetched {
         url: url.into(),
         rev,
@@ -213,13 +217,13 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
 
 /// The whole pipeline for a public https repository.
 pub fn analyze_url(
-    git: &GitOptions,
+    fetch: &FetchOptions,
     url: &str,
     reference: Option<&str>,
     opts: &SpecOptions,
 ) -> Result<(JobSpec, Fetched)> {
     check_https_url(url)?;
-    let fetched = fetch_and_analyze(git, url, reference)?;
+    let fetched = fetch_and_analyze(fetch, url, reference)?;
     let spec = build_spec(&fetched, opts)?;
     Ok((spec, fetched))
 }

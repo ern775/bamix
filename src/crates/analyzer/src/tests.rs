@@ -185,6 +185,36 @@ fn bad_bamix_yaml_is_rejected() {
 
 #[cfg(unix)]
 #[test]
+fn unusable_bamix_yaml_is_an_error_not_a_silent_skip() {
+    let t = repo(&[("CMakeLists.txt", "")]);
+    let real = t.path().join("elsewhere.yaml");
+    fs::write(&real, "build: x\ninstall: y\n").unwrap();
+    std::os::unix::fs::symlink(&real, t.path().join("bamix.yaml")).unwrap();
+    let err = analyze_dir(t.path()).unwrap_err().to_string();
+    assert!(
+        err.contains("bamix.yaml") && err.contains("symlink"),
+        "{err}"
+    );
+
+    let big = repo(&[
+        ("CMakeLists.txt", ""),
+        ("bamix.yaml", &"# x\n".repeat(200_000)),
+    ]);
+    let err = analyze_dir(big.path()).unwrap_err().to_string();
+    assert!(err.contains("larger than"), "{err}");
+
+    let dir = repo(&[("CMakeLists.txt", "")]);
+    fs::create_dir(dir.path().join("bamix.yaml")).unwrap();
+    assert!(
+        analyze_dir(dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("not a regular file")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn symlinked_build_files_are_not_followed() {
     let t = tempfile::tempdir().unwrap();
     let secret = t.path().join("outside.txt");
@@ -292,7 +322,7 @@ fn bad_inputs_are_rejected_by_validation() {
 #[test]
 fn analyze_url_requires_https() {
     let err = analyze_url(
-        &GitOptions::default(),
+        &FetchOptions::default(),
         "git@github.com:a/b.git",
         None,
         &SpecOptions::default(),

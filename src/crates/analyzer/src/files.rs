@@ -5,6 +5,8 @@
 
 use std::path::PathBuf;
 
+use anyhow::{Context, Result, bail};
+
 const MAX_READ_BYTES: u64 = 512 * 1024;
 
 pub struct RepoFiles {
@@ -32,6 +34,31 @@ impl RepoFiles {
         }
         let bytes = std::fs::read(path).ok()?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Reads a file the repository uses to override detection. Unlike `read`, a file that
+    /// exists but cannot be used (symlink, too large, not a regular file) is an error, so the
+    /// override is never skipped silently.
+    pub fn read_override(&self, rel: &str) -> Result<Option<String>> {
+        let path = self.root.join(rel);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {rel}")),
+        };
+        if meta.file_type().is_symlink() {
+            bail!("{rel} is a symlink; symlinks in the repository are not followed");
+        }
+        if !meta.file_type().is_file() {
+            bail!("{rel} is not a regular file");
+        }
+        if meta.len() > MAX_READ_BYTES {
+            bail!("{rel} is larger than {} KiB", MAX_READ_BYTES / 1024);
+        }
+        let bytes = std::fs::read(&path).with_context(|| format!("cannot read {rel}"))?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("{rel} is not valid UTF-8"))
     }
 
     /// The first name from `names` that exists, in the order given.

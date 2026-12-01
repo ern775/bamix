@@ -43,7 +43,8 @@ fn is_source_hash(s: &str) -> bool {
     }
 }
 
-fn is_git_rev(s: &str) -> bool {
+/// A full commit hash: 40 hex digits (SHA-1) or 64 (SHA-256).
+pub fn is_git_rev(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 

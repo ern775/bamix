@@ -8,7 +8,7 @@ mod validate;
 pub use render::{RenderedJob, render};
 pub use result::{BuildFailure, BuildOutcome, BuildSuccess, ClosureEntry};
 pub use spec::{JobSpec, NixpkgsPin, SCHEMA_VERSION, Source};
-pub use validate::check_https_url;
+pub use validate::{check_https_url, is_git_rev};
 
 #[cfg(test)]
 pub(crate) mod testutil {
