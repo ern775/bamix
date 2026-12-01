@@ -29,7 +29,10 @@ pub struct BuildFailure {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub drv_path: Option<String>,
+    /// End of the build log of the failed derivation.
     pub log_tail: Vec<String>,
+    /// The error block nix printed (hash mismatches, missing attributes, exit reason).
+    pub error: Vec<String>,
     pub build_secs: f64,
 }
 
@@ -51,6 +54,7 @@ mod tests {
             timed_out: false,
             drv_path: None,
             log_tail: vec!["boom".into()],
+            error: vec!["error: Cannot build".into()],
             build_secs: 1.5,
         })
     }

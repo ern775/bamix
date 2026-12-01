@@ -1,7 +1,6 @@
-//! Parsers for the JSON that `nix build --json` and `nix path-info --json` print.
-//!
-//! Nix has changed these formats between releases, so the parsers accept every
-//! shape we know about and ignore unknown fields.
+//! Parsers for the output of `nix build --json`, `nix path-info --json` and a few text
+//! outputs. The JSON shapes differ between nix releases, so unknown fields are ignored and
+//! both known path-info shapes are accepted.
 
 use std::collections::BTreeMap;
 
@@ -62,10 +61,8 @@ fn entry_from(path: &str, v: &Value) -> ClosureEntry {
 
 /// `nix path-info -r --json` -> closure entries, sorted by path.
 ///
-/// Accepted shapes:
-/// - array of objects with a `path` field (Nix 2.4+)
-/// - object keyed by store path (newer Nix)
-/// - `{"version": N, "info": { ... }}` wrapper (json-format 2)
+/// Two shapes exist: an array of objects with a `path` field (older nix), and an object
+/// keyed by store path (`--json-format 1` on newer nix).
 pub fn parse_path_info(s: &str) -> Result<Vec<ClosureEntry>> {
     let v: Value = serde_json::from_str(s).context("path-info output is not JSON")?;
     let mut out = match &v {
@@ -77,16 +74,11 @@ pub fn parse_path_info(s: &str) -> Result<Vec<ClosureEntry>> {
                     .map(|p| entry_from(p, it))
             })
             .collect::<Vec<_>>(),
-        Value::Object(map) => {
-            let map = match map.get("info") {
-                Some(Value::Object(inner)) if map.contains_key("version") => inner,
-                _ => map,
-            };
-            map.iter()
-                .filter(|(_, val)| val.is_object())
-                .map(|(k, val)| entry_from(k, val))
-                .collect()
-        }
+        Value::Object(map) => map
+            .iter()
+            .filter(|(_, val)| val.is_object())
+            .map(|(k, val)| entry_from(k, val))
+            .collect(),
         _ => return Err(anyhow!("unexpected path-info JSON shape")),
     };
     out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -104,7 +96,7 @@ pub fn parse_sandbox_setting(config: &str) -> Option<String> {
     })
 }
 
-/// Best-effort: find the last `/nix/store/...drv` mentioned in a log.
+/// The last `/nix/store/...drv` path mentioned in `lines`, if any.
 pub fn find_drv_path(lines: &[String]) -> Option<String> {
     lines.iter().rev().find_map(|line| {
         let start = line.find("/nix/store/")?;
@@ -115,7 +107,17 @@ pub fn find_drv_path(lines: &[String]) -> Option<String> {
     })
 }
 
-/// `nix log` output contains structured `@nix { ... }` marker lines; drop them.
+/// Splits nix's stderr into the build log and nix's own error block, which starts at the
+/// first line beginning with `error:`. Build log lines carry a `name> ` prefix, so a
+/// compiler's `error:` does not match.
+pub fn split_error_block(lines: &[String]) -> (&[String], &[String]) {
+    match lines.iter().position(|l| l.starts_with("error:")) {
+        Some(i) => lines.split_at(i),
+        None => (lines, &[]),
+    }
+}
+
+/// `nix log` output contains `@nix { ... }` marker lines; drop them.
 pub fn strip_nix_markers(text: &str) -> Vec<String> {
     text.lines()
         .filter(|l| !l.starts_with("@nix "))
@@ -157,11 +159,6 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
-        let wrapped = r#"{"version":2,"info":{"b-x":{"narSize":10,"references":["c-glibc"]}}}"#;
-        let w = parse_path_info(wrapped).unwrap();
-        assert_eq!(w[0].path, "/nix/store/b-x");
-        assert_eq!(w[0].references, vec!["/nix/store/c-glibc"]);
-
         assert!(parse_path_info("[]").is_err());
     }
 
@@ -178,7 +175,7 @@ mod tests {
 
     #[test]
     fn real_nix_failure_text() {
-        // Shape of a failed build on the author's Nix (exit code 1, not 100).
+        // A failed build as printed by a real nix (exit status 1).
         let lines: Vec<String> = [
             "error: Cannot build '/nix/store/vdrs0kmcjk0rzxnxnai2rzgylk8lwgw0-hello-c.drv'.",
             "       Reason: builder failed with exit code 1.",
@@ -191,6 +188,24 @@ mod tests {
             find_drv_path(&lines).as_deref(),
             Some("/nix/store/vdrs0kmcjk0rzxnxnai2rzgylk8lwgw0-hello-c.drv")
         );
+    }
+
+    #[test]
+    fn error_block_starts_at_the_first_error_line() {
+        let lines: Vec<String> = [
+            "hello-c> make: *** [all] Error 2",
+            "hello-c> error: expected ';' before '}'",
+            "error: Cannot build '/nix/store/x-hello-c.drv'.",
+            "       Reason: builder failed with exit code 2.",
+        ]
+        .map(String::from)
+        .to_vec();
+        let (log, err) = split_error_block(&lines);
+        assert_eq!(log.len(), 2);
+        assert_eq!(err.len(), 2);
+        assert!(err[0].starts_with("error: Cannot build"));
+        let (log, err) = split_error_block(&lines[..2]);
+        assert_eq!((log.len(), err.len()), (2, 0));
     }
 
     #[test]

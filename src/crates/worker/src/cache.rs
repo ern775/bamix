@@ -1,14 +1,14 @@
-//! Pushing build results to the binary cache (Phase 4).
+//! Pushes a build result to the binary cache.
 //!
-//! Flow: sign the closure with the worker signing key, then `nix copy` it to the cache
-//! machine over ssh-ng. The cache machine accepts the paths because it trusts the worker
-//! public key (see `nixos/bamix-cache.nix`); no trusted-user on the cache is needed.
+//! The closure is signed with the worker key and copied with `nix copy` over ssh-ng. The
+//! cache machine accepts the paths because it trusts the worker's public key (see
+//! `nixos/bamix-cache.nix`), so the push user does not need to be a trusted user there.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
-use crate::runner::{RunOptions, nix_output};
+use crate::runner::{RunOptions, nix_output, nix_output_timeout};
 
 #[derive(Debug, Clone)]
 pub struct CacheConfig {
@@ -30,13 +30,15 @@ pub async fn push(opts: &RunOptions, cfg: &CacheConfig, out_path: &str) -> Resul
     }
     let key = cfg.signing_key.to_string_lossy();
 
-    // `-r` signs the whole closure: locally built dependencies carry no signature yet, and
-    // adding ours to paths that already have cache.nixos.org signatures is harmless.
     nix_output(opts, &["store", "sign", "--key-file", &key, "-r", out_path])
         .await
         .context("signing closure failed")?;
-    nix_output(opts, &["copy", "--to", &cfg.store_uri, out_path])
-        .await
-        .with_context(|| format!("copying {out_path} to {} failed", cfg.store_uri))?;
+    nix_output_timeout(
+        opts,
+        &["copy", "--to", &cfg.store_uri, out_path],
+        opts.push_timeout,
+    )
+    .await
+    .with_context(|| format!("copying {out_path} to {} failed", cfg.store_uri))?;
     Ok(())
 }

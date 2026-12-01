@@ -160,7 +160,7 @@ async fn real_main() -> Result<ExitCode> {
                     if f.timed_out { ", timed out" } else { "" },
                     f.build_secs
                 );
-                for l in &f.log_tail {
+                for l in f.log_tail.iter().chain(&f.error) {
                     println!("  {l}");
                 }
             }

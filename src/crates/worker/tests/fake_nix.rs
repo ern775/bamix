@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use common::JobSpec;
 use tokio::sync::mpsc;
-use worker::runner::{BuildOutcome, RunOptions, run_job};
+use worker::runner::{BuildOutcome, RunOptions, run_job, run_job_as};
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -15,6 +15,9 @@ enum Mode {
     Hangs,
     SandboxOff,
     BadBuildJson,
+    NoisyStderr,
+    HashMismatch,
+    SpawnsChild,
 }
 
 /// Executing a script right after writing it can fail with ETXTBSY ("Text file busy") when
@@ -41,6 +44,7 @@ fn fake_nix(dir: &Path, mode: Mode) -> PathBuf {
 
 fn fake_nix_with(dir: &Path, mode: Mode, copy_cmd: &str) -> PathBuf {
     let calls = dir.join("calls.log").display().to_string();
+    let pidfile = dir.join("child.pid").display().to_string();
     let build = match mode {
         Mode::Ok => {
             r#"echo "compiling..." >&2
@@ -52,8 +56,29 @@ echo "error: builder for '/nix/store/zzz-hello-c.drv' failed with exit code 2;" 
 exit 100"#
         }
         Mode::Hangs => "echo started >&2\nsleep 30",
+        Mode::NoisyStderr => {
+            r#"printf '\377\376 bad bytes\n' >&2
+i=0; while [ $i -lt 3000 ]; do echo "padding line $i ........................................" >&2; i=$((i+1)); done
+echo "last line" >&2
+echo '[{"drvPath":"/nix/store/aaa-hello-c.drv","outputs":{"out":"/nix/store/bbb-hello-c"}}]'"#
+        }
+        Mode::HashMismatch => {
+            r#"echo "error: hash mismatch in fixed-output derivation '/nix/store/zzz-source.drv':" >&2
+echo "         specified: sha256-AAAA" >&2
+echo "            got:    sha256-BBBB" >&2
+exit 1"#
+        }
+        Mode::SpawnsChild => "echo started >&2\nsleep 60 &\necho $! > PIDFILE\nwait",
         Mode::SandboxOff => "echo unreachable >&2",
         Mode::BadBuildJson => "echo 'not json'",
+    };
+    let build = build.replace("PIDFILE", &pidfile);
+    // `nix log` prints nothing for a hash mismatch, which is what real nix does for
+    // fixed-output derivations that fail before running a builder
+    let log_cmd = if matches!(mode, Mode::HashMismatch) {
+        "true"
+    } else {
+        r#"echo "full log line 1"; echo "@nix { \"action\": \"setPhase\" }"; echo "full log line 2""#
     };
     let sandbox = if matches!(mode, Mode::SandboxOff) {
         "false"
@@ -66,7 +91,7 @@ case "$*" in
   *"config show"*) echo "sandbox = {sandbox}" ;;
   *" store sign "*) echo "$*" >> "{calls}" ;;
   *" copy "*) echo "$*" >> "{calls}"; {copy_cmd} ;;
-  *" log "*) echo "full log line 1"; echo "@nix {{ \"action\": \"setPhase\" }}"; echo "full log line 2" ;;
+  *" log "*) {log_cmd} ;;
   *" path-info "*)
     echo '[{{"path":"/nix/store/bbb-hello-c","narSize":100,"references":["/nix/store/ccc-glibc"]}},{{"path":"/nix/store/ccc-glibc","narSize":50,"references":[]}}]' ;;
   *" build "*)
@@ -158,6 +183,10 @@ async fn failing_build_is_a_structured_failure_with_full_log() {
     assert!(!f.timed_out);
     assert_eq!(f.drv_path.as_deref(), Some("/nix/store/zzz-hello-c.drv"));
     assert_eq!(f.log_tail, vec!["full log line 1", "full log line 2"]);
+    assert_eq!(
+        f.error,
+        vec!["error: builder for '/nix/store/zzz-hello-c.drv' failed with exit code 2;"]
+    );
     assert_eq!(work_dirs(tmp.path()), 0);
 }
 
@@ -289,4 +318,116 @@ async fn bad_cache_config_is_rejected() {
     cfg.signing_key = tmp.path().join("missing.key");
     o.cache = Some(cfg);
     assert!(run_job(&spec(), &o, None).await.is_err());
+}
+
+#[tokio::test]
+async fn invalid_utf8_in_the_build_log_does_not_abort_the_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let out = run_job(&spec(), &opts(tmp.path(), Mode::NoisyStderr), Some(tx))
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, BuildOutcome::Succeeded(_)),
+        "the build was cut short: {out:?}"
+    );
+    let mut lines = vec![];
+    while let Some(l) = rx.recv().await {
+        lines.push(l);
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains('\u{fffd}') && l.contains("bad bytes"))
+    );
+    assert_eq!(lines.last().map(String::as_str), Some("last line"));
+    assert_eq!(lines.len(), 3002);
+}
+
+#[tokio::test]
+async fn error_block_survives_an_empty_nix_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run_job(&spec(), &opts(tmp.path(), Mode::HashMismatch), None)
+        .await
+        .unwrap();
+    let BuildOutcome::Failed(f) = out else {
+        panic!("expected failure")
+    };
+    assert_eq!(f.drv_path.as_deref(), Some("/nix/store/zzz-source.drv"));
+    assert_eq!(f.error.len(), 3);
+    assert!(f.error.iter().any(|l| l.contains("got:    sha256-BBBB")));
+    assert!(f.log_tail.is_empty(), "{:?}", f.log_tail);
+}
+
+fn process_alive(pid: i32) -> bool {
+    // a zombie has already exited, it only waits to be reaped
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z')),
+        Err(_) => false,
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_run_kills_the_whole_process_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let o = opts(tmp.path(), Mode::SpawnsChild);
+    let r = tokio::time::timeout(Duration::from_millis(1500), run_job(&spec(), &o, None)).await;
+    assert!(r.is_err(), "the run should still have been in progress");
+    let pid: i32 = std::fs::read_to_string(tmp.path().join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while process_alive(pid) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !process_alive(pid),
+        "child {pid} survived the cancelled run"
+    );
+}
+
+#[tokio::test]
+async fn push_has_its_own_timeout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut o = opts(tmp.path(), Mode::Ok);
+    o.nix_bin = fake_nix_with(tmp.path(), Mode::Ok, "sleep 30");
+    o.push_timeout = Duration::from_millis(500);
+    o.cache = Some(cache_cfg(tmp.path()));
+    let t = Instant::now();
+    let err = run_job(&spec(), &o, None).await.unwrap_err();
+    assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+    assert!(t.elapsed() < Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn job_ids_cannot_escape_the_work_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let o = opts(tmp.path(), Mode::Ok);
+    let err = run_job_as("../evil".into(), &spec(), &o, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("invalid job id"), "{err:#}");
+    assert!(!tmp.path().join("evil").exists());
+    assert_eq!(work_dirs(tmp.path()), 0);
+}
+
+#[tokio::test]
+async fn work_directories_are_private() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut o = opts(tmp.path(), Mode::Ok);
+    o.keep_workdir = true;
+    run_job(&spec(), &o, None).await.unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let root = tmp.path().join("work");
+    let job = std::fs::read_dir(&root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!((mode(&root), mode(&job)), (0o700, 0o700));
 }

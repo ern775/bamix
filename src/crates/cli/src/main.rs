@@ -277,10 +277,10 @@ fn report(outcome: &BuildOutcome) {
                 if f.timed_out { ", timed out" } else { "" },
                 f.build_secs
             );
-            for l in &f.log_tail {
+            for l in f.log_tail.iter().chain(&f.error) {
                 eprintln!("  {l}");
             }
-            if f.log_tail.iter().any(|l| l.contains("hash mismatch")) {
+            if f.error.iter().any(|l| l.contains("hash mismatch")) {
                 eprintln!(
                     "\nhint: a hash mismatch usually means the source needs fetch options \
                            bamix doesn't support yet (submodules, LFS); the `got:` hash above is what Nix computed"

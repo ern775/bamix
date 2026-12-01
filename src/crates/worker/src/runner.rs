@@ -1,12 +1,13 @@
-//! Runs one job: validate -> render -> `nix build` -> closure.
+//! Runs one job through `nix build` on this machine and reports how it went.
 //!
-//! Error model (matters for Phase 8 retry policy):
-//!
-//! - `Err(_)` is an infrastructure problem (nix missing, sandbox off, unparseable output,
-//!   cannot create the work dir). Safe to retry on another worker.
-//! - `Ok(BuildOutcome::Failed)` means the job itself failed or timed out. Do not blindly retry.
+//! `run_job` returns `Err` when something other than the job went wrong: nix is missing,
+//! the sandbox is off, output cannot be parsed, or the push to the cache failed. It returns
+//! `Ok(BuildOutcome::Failed)` when `nix build` exited non-zero or timed out. Nix uses the
+//! same exit status for a failing builder and for fetch or evaluation errors, so those end
+//! up as `Failed` too.
 
 use std::collections::VecDeque;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,18 +23,28 @@ use tracing::{info, warn};
 use crate::cache::{self, CacheConfig};
 use crate::nixjson;
 
-/// Receives build log lines as they appear (later: forwarded to the dispatcher).
+/// Receives build log lines as they are printed.
 pub type LogTx = UnboundedSender<String>;
+
+/// Longest chunk read at once from a child's stderr. A longer line is split, which keeps
+/// memory bounded for tools that print progress bars without newlines.
+const MAX_LINE_BYTES: u64 = 64 * 1024;
+
+/// Timeout for the short nix queries (config, path-info, log, sign).
+const QUERY_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub nix_bin: PathBuf,
     pub work_root: PathBuf,
+    /// Limit for `nix build` itself.
     pub timeout: Duration,
+    /// Limit for copying the result to the cache.
+    pub push_timeout: Duration,
     pub keep_workdir: bool,
     pub require_sandbox: bool,
     pub log_tail_lines: usize,
-    /// If set, successful builds are signed and pushed here before being reported.
+    /// Sign and push successful builds here before reporting them.
     pub cache: Option<CacheConfig>,
 }
 
@@ -41,8 +52,9 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             nix_bin: "nix".into(),
-            work_root: std::env::temp_dir().join("bamix-worker"),
+            work_root: default_work_root(),
             timeout: Duration::from_secs(3600),
+            push_timeout: Duration::from_secs(1800),
             keep_workdir: false,
             require_sandbox: true,
             log_tail_lines: 200,
@@ -51,7 +63,14 @@ impl Default for RunOptions {
     }
 }
 
-/// Per-job work directory, removed on drop unless `keep`.
+/// A directory per user, so two users on one machine do not share (or fight over) it.
+fn default_work_root() -> PathBuf {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    std::env::temp_dir().join(format!("bamix-worker-{uid}"))
+}
+
+/// Per-job work directory, removed on drop unless `keep` is set.
 struct WorkDir {
     path: PathBuf,
     keep: bool,
@@ -59,7 +78,10 @@ struct WorkDir {
 
 impl WorkDir {
     fn create(path: PathBuf, keep: bool) -> Result<Self> {
-        std::fs::create_dir_all(&path)
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&path)
             .with_context(|| format!("cannot create work dir {}", path.display()))?;
         Ok(Self { path, keep })
     }
@@ -74,12 +96,48 @@ impl Drop for WorkDir {
 }
 
 fn new_job_id(name: &str) -> String {
-    // Phase 6 replaces this with a dispatcher-issued UUIDv7/ULID.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("{name}-{nanos:x}-{}", std::process::id())
+}
+
+/// The id becomes a directory name, so it must not be able to leave the work root.
+fn check_job_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 160
+        && !id.starts_with('.')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !ok {
+        bail!("invalid job id: {id:?}");
+    }
+    Ok(())
+}
+
+/// Kills a child's whole process group when dropped, so cancelling a run leaves nothing
+/// behind. Call `disarm` once the child has exited: the group id may be reused afterwards.
+struct GroupGuard(Option<i32>);
+
+impl GroupGuard {
+    fn kill(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            // SAFETY: plain syscall on a group id that `process_group(0)` gave our child.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        self.kill();
+    }
 }
 
 struct Captured {
@@ -89,35 +147,50 @@ struct Captured {
     timed_out: bool,
 }
 
-/// Spawn `cmd` in its own process group; stream stderr line by line; capture stdout;
-/// kill the whole group on timeout.
+/// Runs `cmd` in its own process group, forwarding stderr line by line and keeping the last
+/// `tail_lines` of it. The whole group is killed on timeout or if the future is dropped.
 async fn run_streaming(
     mut cmd: Command,
-    timeout: Option<Duration>,
+    timeout: Duration,
     log: Option<&LogTx>,
     tail_lines: usize,
 ) -> Result<Captured> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .process_group(0);
     let mut child = cmd.spawn().context("failed to spawn process")?;
-    let pid = child.id();
+    let mut guard = GroupGuard(child.id().and_then(|pid| i32::try_from(pid).ok()));
 
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
 
     let out_task = tokio::spawn(async move {
-        let mut buf = String::new();
-        let _ = stdout.read_to_string(&mut buf).await;
-        buf
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
     });
+
     let log = log.cloned();
     let err_task = tokio::spawn(async move {
-        let mut tail: VecDeque<String> = VecDeque::with_capacity(tail_lines + 1);
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stderr);
+        let mut raw = Vec::new();
+        let mut tail: VecDeque<String> = VecDeque::new();
+        loop {
+            raw.clear();
+            // Read bytes, not str: a single invalid UTF-8 byte must not end the loop,
+            // because the child would then be killed by SIGPIPE on its next write.
+            let read = (&mut reader)
+                .take(MAX_LINE_BYTES)
+                .read_until(b'\n', &mut raw)
+                .await;
+            match read {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = String::from_utf8_lossy(&raw)
+                .trim_end_matches(['\n', '\r'])
+                .to_string();
             if let Some(tx) = &log {
                 let _ = tx.send(line.clone());
             }
@@ -131,19 +204,16 @@ async fn run_streaming(
         tail.into_iter().collect::<Vec<_>>()
     });
 
-    let (status, timed_out) = match timeout {
-        Some(t) => match tokio::time::timeout(t, child.wait()).await {
-            Ok(r) => (Some(r.context("wait failed")?), false),
-            Err(_) => {
-                if let Some(pid) = pid {
-                    // SAFETY: plain syscall; pid is our child's pgid (process_group(0)).
-                    unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
-                }
-                let _ = child.wait().await;
-                (None, true)
-            }
-        },
-        None => (Some(child.wait().await.context("wait failed")?), false),
+    let (status, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => {
+            guard.disarm();
+            (Some(status.context("waiting for process failed")?), false)
+        }
+        Err(_) => {
+            guard.kill();
+            let _ = child.wait().await;
+            (None, true)
+        }
     };
 
     Ok(Captured {
@@ -161,22 +231,31 @@ fn nix_cmd(opts: &RunOptions, args: &[&str]) -> Command {
     c
 }
 
-/// Run a short nix command and return stdout, failing on non-zero exit.
+/// Runs a short nix command and returns its stdout.
 pub(crate) async fn nix_output(opts: &RunOptions, args: &[&str]) -> Result<String> {
-    let cap = run_streaming(
-        nix_cmd(opts, args),
-        Some(Duration::from_secs(120)),
-        None,
-        20,
-    )
-    .await?;
+    nix_output_timeout(opts, args, QUERY_TIMEOUT).await
+}
+
+pub(crate) async fn nix_output_timeout(
+    opts: &RunOptions,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String> {
+    let cap = run_streaming(nix_cmd(opts, args), timeout, None, 20).await?;
+    if cap.timed_out {
+        bail!(
+            "`nix {}` timed out after {}s",
+            args.join(" "),
+            timeout.as_secs()
+        );
+    }
     match cap.status {
         Some(s) if s.success() => Ok(cap.stdout),
         _ => bail!("`nix {}` failed: {}", args.join(" "), cap.tail.join(" | ")),
     }
 }
 
-/// Refuse to build unless Nix reports `sandbox = true`.
+/// Refuses to build unless nix reports `sandbox = true`.
 pub async fn preflight_sandbox(opts: &RunOptions) -> Result<()> {
     let cfg = match nix_output(opts, &["config", "show"]).await {
         Ok(s) => s,
@@ -202,14 +281,15 @@ pub async fn run_job(
     run_job_as(new_job_id(&spec.name), spec, opts, log).await
 }
 
-/// Like `run_job`, with a caller-chosen id (the dispatcher's job id, from Phase 6.4 on).
+/// Like `run_job`, with a caller-chosen job id.
 pub async fn run_job_as(
     job_id: String,
     spec: &JobSpec,
     opts: &RunOptions,
     log: Option<LogTx>,
 ) -> Result<BuildOutcome> {
-    let rendered = render(spec)?; // validates first
+    check_job_id(&job_id)?;
+    let rendered = render(spec)?;
     if opts.require_sandbox {
         preflight_sandbox(opts).await?;
     }
@@ -232,7 +312,7 @@ pub async fn run_job_as(
                 "-L",
             ],
         ),
-        Some(opts.timeout),
+        opts.timeout,
         log.as_ref(),
         opts.log_tail_lines,
     )
@@ -240,49 +320,18 @@ pub async fn run_job_as(
     let build_secs = started.elapsed().as_secs_f64();
 
     if cap.timed_out || !cap.status.is_some_and(|s| s.success()) {
-        let drv_path = nixjson::find_drv_path(&cap.tail);
-        let mut log_tail = cap.tail;
-        if let Some(drv) = &drv_path {
-            // Full log of the failed derivation is more useful than nix's trailer.
-            if let Ok(full) = nix_output(opts, &["log", drv]).await {
-                let lines = nixjson::strip_nix_markers(&full);
-                let skip = lines.len().saturating_sub(opts.log_tail_lines);
-                log_tail = lines[skip..].to_vec();
-            }
-        }
         warn!(%job_id, timed_out = cap.timed_out, "build failed");
-        return Ok(BuildOutcome::Failed(BuildFailure {
-            job_id,
-            exit_code: cap.status.and_then(|s| s.code()),
-            timed_out: cap.timed_out,
-            drv_path,
-            log_tail,
-            build_secs,
-        }));
+        return Ok(BuildOutcome::Failed(
+            failure_report(opts, job_id, &cap, build_secs).await,
+        ));
     }
 
     let (out_path, drv_path) = nixjson::parse_build_json(&cap.stdout)?;
-    // Newer Nix warns (and will eventually fail) unless the JSON format is explicit;
-    // older Nix doesn't know the flag, so fall back to the plain form.
-    let info_json = match nix_output(
-        opts,
-        &["path-info", "-r", "--json", "--json-format", "1", &out_path],
-    )
-    .await
-    {
-        Ok(j) => j,
-        Err(_) => nix_output(opts, &["path-info", "-r", "--json", &out_path]).await?,
-    };
-    let closure = nixjson::parse_path_info(&info_json)?;
-    if !closure.iter().any(|e| e.path == out_path) {
-        return Err(anyhow!(
-            "closure does not contain the build output {out_path}"
-        ));
-    }
+    let closure = closure_of(opts, &out_path).await?;
     let closure_nar_size = closure.iter().filter_map(|e| e.nar_size).sum();
     info!(%job_id, %out_path, entries = closure.len(), "build succeeded");
 
-    // Push before reporting success: a result nobody can fetch is not a success.
+    // A result nobody can fetch is not a success, so push before reporting.
     let pushed_to = match &opts.cache {
         Some(cfg) => {
             cache::push(opts, cfg, &out_path).await?;
@@ -301,4 +350,78 @@ pub async fn run_job_as(
         build_secs,
         pushed_to,
     }))
+}
+
+/// Builds the failure report. The build log comes from `nix log` when it has content;
+/// nix's own error block (hash mismatches, missing attributes, ...) is kept separately
+/// because `nix log` does not include it.
+async fn failure_report(
+    opts: &RunOptions,
+    job_id: String,
+    cap: &Captured,
+    build_secs: f64,
+) -> BuildFailure {
+    let (log_part, error_part) = nixjson::split_error_block(&cap.tail);
+    let mut log_tail = log_part.to_vec();
+    let drv_path = nixjson::find_drv_path(&cap.tail);
+    if let Some(drv) = &drv_path
+        && let Ok(full) = nix_output(opts, &["log", drv]).await
+    {
+        let lines = nixjson::strip_nix_markers(&full);
+        if !lines.is_empty() {
+            let skip = lines.len().saturating_sub(opts.log_tail_lines);
+            log_tail = lines[skip..].to_vec();
+        }
+    }
+    BuildFailure {
+        job_id,
+        exit_code: cap.status.and_then(|s| s.code()),
+        timed_out: cap.timed_out,
+        drv_path,
+        log_tail,
+        error: error_part.to_vec(),
+        build_secs,
+    }
+}
+
+/// Runtime closure of `out_path`, with sizes and signatures.
+async fn closure_of(opts: &RunOptions, out_path: &str) -> Result<Vec<common::ClosureEntry>> {
+    // Newer nix warns, and will eventually refuse, `--json` without an explicit format;
+    // older nix does not know `--json-format`.
+    let json = match nix_output(
+        opts,
+        &["path-info", "-r", "--json", "--json-format", "1", out_path],
+    )
+    .await
+    {
+        Ok(json) => json,
+        Err(_) => nix_output(opts, &["path-info", "-r", "--json", out_path]).await?,
+    };
+    let closure = nixjson::parse_path_info(&json)?;
+    if !closure.iter().any(|e| e.path == out_path) {
+        bail!("closure does not contain the build output {out_path}");
+    }
+    Ok(closure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_ids_cannot_escape_the_work_root() {
+        for bad in ["", "..", "../evil", "a/b", ".hidden", "a b", "a\nb"] {
+            assert!(check_job_id(bad).is_err(), "accepted {bad:?}");
+        }
+        for ok in ["hello-c-18e9-1234", "a.b_c-d", "lz4"] {
+            check_job_id(ok).unwrap();
+        }
+    }
+
+    #[test]
+    fn default_work_root_is_per_user() {
+        let root = default_work_root();
+        let name = root.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("bamix-worker-") && name[13..].parse::<u32>().is_ok());
+    }
 }
