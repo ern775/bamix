@@ -9,6 +9,9 @@ pub struct ClosureEntry {
     pub path: String,
     pub nar_size: Option<u64>,
     pub references: Vec<String>,
+    /// Signatures nix has recorded for this path; empty for paths built locally.
+    #[serde(default)]
+    pub signatures: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

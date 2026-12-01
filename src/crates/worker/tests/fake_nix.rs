@@ -18,6 +18,7 @@ enum Mode {
     NoisyStderr,
     HashMismatch,
     SpawnsChild,
+    AllSigned,
 }
 
 /// Executing a script right after writing it can fail with ETXTBSY ("Text file busy") when
@@ -46,7 +47,7 @@ fn fake_nix_with(dir: &Path, mode: Mode, copy_cmd: &str) -> PathBuf {
     let calls = dir.join("calls.log").display().to_string();
     let pidfile = dir.join("child.pid").display().to_string();
     let build = match mode {
-        Mode::Ok => {
+        Mode::Ok | Mode::AllSigned => {
             r#"echo "compiling..." >&2
 echo '[{"drvPath":"/nix/store/aaa-hello-c.drv","outputs":{"out":"/nix/store/bbb-hello-c"}}]'"#
         }
@@ -80,6 +81,13 @@ exit 1"#
     } else {
         r#"echo "full log line 1"; echo "@nix { \"action\": \"setPhase\" }"; echo "full log line 2""#
     };
+    // bbb-hello-c was built locally (unsigned); ccc-glibc came from cache.nixos.org
+    let glibc_sigs = r#"["cache.nixos.org-1:abc"]"#;
+    let hello_sigs = if matches!(mode, Mode::AllSigned) {
+        r#"["bamix-worker-1:def"]"#
+    } else {
+        "[]"
+    };
     let sandbox = if matches!(mode, Mode::SandboxOff) {
         "false"
     } else {
@@ -93,7 +101,7 @@ case "$*" in
   *" copy "*) echo "$*" >> "{calls}"; {copy_cmd} ;;
   *" log "*) {log_cmd} ;;
   *" path-info "*)
-    echo '[{{"path":"/nix/store/bbb-hello-c","narSize":100,"references":["/nix/store/ccc-glibc"]}},{{"path":"/nix/store/ccc-glibc","narSize":50,"references":[]}}]' ;;
+    echo '[{{"path":"/nix/store/bbb-hello-c","narSize":100,"references":["/nix/store/ccc-glibc"],"signatures":{hello_sigs}}},{{"path":"/nix/store/ccc-glibc","narSize":50,"references":[],"signatures":{glibc_sigs}}}]' ;;
   *" build "*)
     {build}
     ;;
@@ -274,10 +282,15 @@ async fn success_signs_then_pushes_before_reporting() {
     let calls = std::fs::read_to_string(tmp.path().join("calls.log")).unwrap();
     let lines: Vec<&str> = calls.lines().collect();
     assert_eq!(lines.len(), 2, "{calls}");
+    assert!(lines[0].contains("store sign") && lines[0].contains("worker.secret"));
     assert!(
-        lines[0].contains("store sign")
-            && lines[0].contains("worker.secret")
-            && lines[0].contains(" -r ")
+        !lines[0].contains(" -r "),
+        "must not sign the whole closure"
+    );
+    assert!(lines[0].ends_with("/nix/store/bbb-hello-c"), "{}", lines[0]);
+    assert!(
+        !lines[0].contains("ccc-glibc"),
+        "paths that already have signatures must not be re-signed"
     );
     assert!(lines[1].contains("copy --to ssh-ng://bamix-push@cache /nix/store/bbb-hello-c"));
 }
@@ -430,4 +443,16 @@ async fn work_directories_are_private() {
         .unwrap()
         .path();
     assert_eq!((mode(&root), mode(&job)), (0o700, 0o700));
+}
+
+#[tokio::test]
+async fn nothing_is_signed_when_every_path_already_has_a_signature() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut o = opts(tmp.path(), Mode::AllSigned);
+    o.cache = Some(cache_cfg(tmp.path()));
+    run_job(&spec(), &o, None).await.unwrap();
+    let calls = std::fs::read_to_string(tmp.path().join("calls.log")).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 1, "{calls}");
+    assert!(lines[0].contains("copy --to"));
 }

@@ -334,7 +334,7 @@ pub async fn run_job_as(
     // A result nobody can fetch is not a success, so push before reporting.
     let pushed_to = match &opts.cache {
         Some(cfg) => {
-            cache::push(opts, cfg, &out_path).await?;
+            cache::push(opts, cfg, &out_path, &closure).await?;
             info!(%job_id, cache = %cfg.store_uri, "pushed to cache");
             Some(cfg.store_uri.clone())
         }

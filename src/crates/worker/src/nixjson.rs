@@ -42,20 +42,20 @@ fn normalize_store_path(p: &str) -> String {
     }
 }
 
+fn strings<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a str> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
 fn entry_from(path: &str, v: &Value) -> ClosureEntry {
     ClosureEntry {
         path: normalize_store_path(path),
         nar_size: v.get("narSize").and_then(Value::as_u64),
-        references: v
-            .get("references")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(normalize_store_path)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        references: strings(v, "references").map(normalize_store_path).collect(),
+        signatures: strings(v, "signatures").map(str::to_owned).collect(),
     }
 }
 
@@ -171,6 +171,14 @@ mod tests {
         assert_eq!(hello.nar_size, Some(16176));
         assert_eq!(hello.references.len(), 1);
         assert_eq!(c.iter().filter_map(|e| e.nar_size).sum::<u64>(), 38_252_104);
+        // only the locally built path lacks a signature
+        let unsigned: Vec<&str> = c
+            .iter()
+            .filter(|e| e.signatures.is_empty())
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(unsigned.len(), 1);
+        assert!(unsigned[0].ends_with("-hello-c"));
     }
 
     #[test]

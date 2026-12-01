@@ -1,12 +1,16 @@
 //! Pushes a build result to the binary cache.
 //!
-//! The closure is signed with the worker key and copied with `nix copy` over ssh-ng. The
-//! cache machine accepts the paths because it trusts the worker's public key (see
-//! `nixos/bamix-cache.nix`), so the push user does not need to be a trusted user there.
+//! Paths without a signature are signed with the worker key, then the closure is copied
+//! with `nix copy` over ssh-ng. Paths that already carry a signature (anything fetched
+//! from cache.nixos.org) are left alone: the worker key only vouches for what the worker
+//! built. The cache machine accepts the paths because it trusts the worker's public key
+//! (see `nixos/bamix-cache.nix`), so the push user does not need to be a trusted user.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+
+use common::ClosureEntry;
 
 use crate::runner::{RunOptions, nix_output, nix_output_timeout};
 
@@ -18,7 +22,16 @@ pub struct CacheConfig {
     pub signing_key: PathBuf,
 }
 
-pub async fn push(opts: &RunOptions, cfg: &CacheConfig, out_path: &str) -> Result<()> {
+/// Paths signed per `nix store sign` call, to stay well below argument length limits.
+const SIGN_BATCH: usize = 100;
+
+/// Signs the unsigned paths of `closure`, then copies `out_path` and its closure to the cache.
+pub async fn push(
+    opts: &RunOptions,
+    cfg: &CacheConfig,
+    out_path: &str,
+    closure: &[ClosureEntry],
+) -> Result<()> {
     if !cfg.store_uri.starts_with("ssh-ng://") && !cfg.store_uri.starts_with("ssh://") {
         bail!(
             "cache store URI must be ssh-ng:// or ssh://: {:?}",
@@ -30,9 +43,18 @@ pub async fn push(opts: &RunOptions, cfg: &CacheConfig, out_path: &str) -> Resul
     }
     let key = cfg.signing_key.to_string_lossy();
 
-    nix_output(opts, &["store", "sign", "--key-file", &key, "-r", out_path])
-        .await
-        .context("signing closure failed")?;
+    let unsigned: Vec<&str> = closure
+        .iter()
+        .filter(|e| e.signatures.is_empty())
+        .map(|e| e.path.as_str())
+        .collect();
+    for batch in unsigned.chunks(SIGN_BATCH) {
+        let mut args = vec!["store", "sign", "--key-file", &key];
+        args.extend_from_slice(batch);
+        nix_output(opts, &args)
+            .await
+            .context("signing paths failed")?;
+    }
     nix_output_timeout(
         opts,
         &["copy", "--to", &cfg.store_uri, out_path],
