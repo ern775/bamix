@@ -12,6 +12,24 @@ const JOB: &str = concat!(
     "/../../examples/hello-c/job.yaml"
 );
 
+/// Executing a script right after writing it can fail with ETXTBSY ("Text file busy") when
+/// another test thread forks while the file is still open for writing. Run it once,
+/// retrying, so every later real invocation is safe.
+fn wait_until_executable(path: &Path) {
+    for _ in 0..300 {
+        match std::process::Command::new(path)
+            .arg("--bamix-warmup")
+            .output()
+        {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => return,
+        }
+    }
+    panic!("{} stayed busy", path.display());
+}
+
 fn fake_nix(dir: &Path, build_exit: i32) -> std::path::PathBuf {
     let out = dir.join("out");
     std::fs::create_dir_all(out.join("bin")).unwrap();
@@ -36,6 +54,7 @@ esac
     let nix = dir.join("nix");
     std::fs::write(&nix, script).unwrap();
     std::fs::set_permissions(&nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&nix);
     nix
 }
 

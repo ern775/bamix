@@ -17,6 +17,24 @@ enum Mode {
     BadBuildJson,
 }
 
+/// Executing a script right after writing it can fail with ETXTBSY ("Text file busy") when
+/// another test thread forks while the file is still open for writing. Run it once,
+/// retrying, so every later real invocation is safe.
+fn wait_until_executable(path: &Path) {
+    for _ in 0..300 {
+        match std::process::Command::new(path)
+            .arg("--bamix-warmup")
+            .output()
+        {
+            Err(e) if e.raw_os_error() == Some(26) => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => return,
+        }
+    }
+    panic!("{} stayed busy", path.display());
+}
+
 fn fake_nix(dir: &Path, mode: Mode) -> PathBuf {
     fake_nix_with(dir, mode, "true")
 }
@@ -61,6 +79,7 @@ esac
     let p = dir.join("nix");
     std::fs::write(&p, script).unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wait_until_executable(&p);
     p
 }
 

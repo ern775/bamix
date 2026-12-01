@@ -180,9 +180,12 @@ pub(crate) async fn nix_output(opts: &RunOptions, args: &[&str]) -> Result<Strin
 pub async fn preflight_sandbox(opts: &RunOptions) -> Result<()> {
     let cfg = match nix_output(opts, &["config", "show"]).await {
         Ok(s) => s,
-        Err(_) => nix_output(opts, &["show-config"])
-            .await
-            .context("could not read nix config (tried `nix config show` and `nix show-config`)")?,
+        Err(first) => nix_output(opts, &["show-config"]).await.map_err(|second| {
+            anyhow!(
+                "could not read nix config: `nix config show` failed ({first:#}); \
+                 `nix show-config` failed ({second:#})"
+            )
+        })?,
     };
     match nixjson::parse_sandbox_setting(&cfg).as_deref() {
         Some("true") => Ok(()),
