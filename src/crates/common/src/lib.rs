@@ -1,20 +1,14 @@
-//! Shared types: the job spec, its validation, the Nix generator, and the wire protocol.
+//! Shared types: the job spec, its validation, the Nix generator and the build result types.
 
-mod protocol;
 mod render;
+mod result;
 mod spec;
 mod validate;
 
-pub use protocol::{
-    BuildFailure, BuildOutcome, BuildSuccess, ClosureEntry, DispatcherToWorker, JobId, JobState,
-    PROTOCOL_VERSION, Secret, WorkerId, WorkerInfo, WorkerToDispatcher, check_protocol_version,
-};
 pub use render::{RenderedJob, render};
+pub use result::{BuildFailure, BuildOutcome, BuildSuccess, ClosureEntry};
 pub use spec::{JobSpec, NixpkgsPin, SCHEMA_VERSION, Source};
-pub use validate::{
-    MAX_ENV_VALUE_BYTES, MAX_ENV_VARS, MAX_NAME_LEN, MAX_PACKAGES, MAX_SCRIPT_BYTES, MAX_URL_LEN,
-    check_https_url,
-};
+pub use validate::check_https_url;
 
 #[cfg(test)]
 pub(crate) mod testutil {
