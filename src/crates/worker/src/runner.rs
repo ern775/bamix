@@ -18,7 +18,6 @@ use common::{JobSpec, render};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{info, warn};
 
 use crate::cache::{self, CacheConfig};
 use crate::nixjson;
@@ -297,7 +296,6 @@ pub async fn run_job_as(
     let work = WorkDir::create(opts.work_root.join(&job_id), opts.keep_workdir)?;
     rendered.write_to(&work.path)?;
     let default_nix = work.path.join("default.nix");
-    info!(%job_id, dir = %work.path.display(), "starting build");
 
     let started = Instant::now();
     let cap = run_streaming(
@@ -320,7 +318,6 @@ pub async fn run_job_as(
     let build_secs = started.elapsed().as_secs_f64();
 
     if cap.timed_out || !cap.status.is_some_and(|s| s.success()) {
-        warn!(%job_id, timed_out = cap.timed_out, "build failed");
         return Ok(BuildOutcome::Failed(
             failure_report(opts, job_id, &cap, build_secs).await,
         ));
@@ -329,13 +326,11 @@ pub async fn run_job_as(
     let (out_path, drv_path) = nixjson::parse_build_json(&cap.stdout)?;
     let closure = closure_of(opts, &out_path).await?;
     let closure_nar_size = closure.iter().filter_map(|e| e.nar_size).sum();
-    info!(%job_id, %out_path, entries = closure.len(), "build succeeded");
 
     // A result nobody can fetch is not a success, so push before reporting.
     let pushed_to = match &opts.cache {
         Some(cfg) => {
             cache::push(opts, cfg, &out_path, &closure).await?;
-            info!(%job_id, cache = %cfg.store_uri, "pushed to cache");
             Some(cfg.store_uri.clone())
         }
         None => None,

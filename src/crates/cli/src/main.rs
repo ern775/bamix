@@ -1,12 +1,12 @@
-//! `bamix`: local mode (Phase 5 demo). Give it a public git URL, it freezes a build spec,
-//! builds it with Nix on this machine, and can run the result. Talking to a dispatcher
-//! comes in Phase 7.
+//! `bamix`: freezes a build spec for a public git repository, builds it with Nix on this
+//! machine and can run the result.
 
 mod run;
 
 use std::collections::BTreeMap;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, ExitStatus};
 use std::time::Duration;
 
 use analyzer::{FetchOptions, SpecOptions};
@@ -51,6 +51,17 @@ enum Cmd {
         spec: SpecArgs,
         #[command(flatten)]
         build: BuildArgs,
+        /// Print the outcome as JSON on stdout (progress and logs stay on stderr)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write the Nix expression and phase scripts generated for a job.yaml, without building.
+    Render {
+        /// Path to a job.yaml
+        spec: PathBuf,
+        /// Directory to write default.nix, build.sh and install.sh into
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Build, then run a program from the result.
     Run {
@@ -136,6 +147,28 @@ fn parse_env(items: &[String]) -> Result<BTreeMap<String, String>> {
 }
 
 impl SpecArgs {
+    /// Names of the spec-shaping flags that were given.
+    fn used_flags(&self) -> Vec<&'static str> {
+        let given = [
+            ("--ref", self.reference.is_some()),
+            ("--name", self.name.is_some()),
+            ("--native", !self.native.is_empty()),
+            ("--lib", !self.libs.is_empty()),
+            ("--env", !self.env.is_empty()),
+            ("--configure", self.configure.is_some()),
+            ("--build", self.build.is_some()),
+            ("--check", self.check.is_some()),
+            ("--install", self.install.is_some()),
+            ("--accept-hints", self.accept_hints),
+            ("--nixpkgs-rev", self.nixpkgs_rev.is_some()),
+            ("--nixpkgs-sha256", self.nixpkgs_sha256.is_some()),
+        ];
+        given
+            .into_iter()
+            .filter_map(|(flag, used)| used.then_some(flag))
+            .collect()
+    }
+
     fn to_options(&self) -> Result<SpecOptions> {
         Ok(SpecOptions {
             name: self.name.clone(),
@@ -210,7 +243,6 @@ fn print_summary(spec: &JobSpec, fetched: Option<&analyzer::Fetched>) {
     eprintln!();
 }
 
-/// A URL is analyzed; anything else must be a job.yaml.
 fn fetch_options(nix_bin: &Path) -> FetchOptions {
     FetchOptions {
         nix_bin: nix_bin.to_path_buf(),
@@ -218,6 +250,7 @@ fn fetch_options(nix_bin: &Path) -> FetchOptions {
     }
 }
 
+/// A URL is analyzed and frozen into a spec; anything else must be a job.yaml.
 fn load_spec(target: &str, args: &SpecArgs, nix_bin: &Path) -> Result<JobSpec> {
     if target.starts_with("https://") {
         eprintln!("analyzing {target} ...");
@@ -230,7 +263,14 @@ fn load_spec(target: &str, args: &SpecArgs, nix_bin: &Path) -> Result<JobSpec> {
         print_summary(&spec, Some(&fetched));
         Ok(spec)
     } else {
-        let spec = JobSpec::from_path(std::path::Path::new(target))?;
+        let used = args.used_flags();
+        if !used.is_empty() {
+            bail!(
+                "{} only apply when the target is a repository URL; edit {target} instead",
+                used.join(", ")
+            );
+        }
+        let spec = JobSpec::from_path(Path::new(target))?;
         spec.validate()?;
         Ok(spec)
     }
@@ -300,6 +340,15 @@ fn report(outcome: &BuildOutcome) {
     }
 }
 
+/// The exit code to report for a child: its own, or 128 plus the signal that killed it.
+fn exit_status_code(status: ExitStatus) -> u8 {
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|sig| 128 + sig))
+        .unwrap_or(1);
+    u8::try_from(code.clamp(0, 255)).unwrap_or(1)
+}
+
 async fn real_main() -> Result<ExitCode> {
     match Cli::parse().cmd {
         Cmd::Analyze {
@@ -325,14 +374,24 @@ async fn real_main() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Render { spec, out } => {
+            let spec = JobSpec::from_path(&spec)?;
+            common::render(&spec)?.write_to(&out)?;
+            eprintln!("wrote {}", out.display());
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Build {
             target,
             spec,
             build: b,
+            json,
         } => {
             let frozen = load_spec(&target, &spec, &b.nix_bin)?;
             let outcome = self::build(&frozen, &b).await?;
             report(&outcome);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            }
             Ok(match outcome {
                 BuildOutcome::Succeeded(_) => ExitCode::SUCCESS,
                 BuildOutcome::Failed(_) => ExitCode::from(1),
@@ -351,16 +410,10 @@ async fn real_main() -> Result<ExitCode> {
             let BuildOutcome::Succeeded(ok) = outcome else {
                 return Ok(ExitCode::from(1));
             };
-            let program = run::find_binary(
-                std::path::Path::new(&ok.out_path),
-                bin.as_deref(),
-                &frozen.name,
-            )?;
+            let program = run::find_binary(Path::new(&ok.out_path), bin.as_deref(), &frozen.name)?;
             eprintln!("\n== running {} ==", program.display());
             let status = std::process::Command::new(&program).args(&args).status()?;
-            Ok(ExitCode::from(
-                status.code().unwrap_or(1).clamp(0, 255) as u8
-            ))
+            Ok(ExitCode::from(exit_status_code(status)))
         }
     }
 }

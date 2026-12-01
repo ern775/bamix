@@ -1,9 +1,8 @@
-//! Bamix worker: runs one `JobSpec` through `nix build` locally (Phase 3).
+//! Runs a `JobSpec` through `nix build` on this machine.
 //!
-//! Layout:
-//! - `nixjson`: tolerant parsers for Nix's JSON output (pure, unit-tested)
-//! - `cache`:   sign + push results to the binary cache
-//! - `runner`:  work dir, process supervision, log streaming, timeouts, outcome types
+//! - `runner`: work directory, process supervision, log streaming, timeouts
+//! - `cache`: signing and pushing results to the binary cache
+//! - `nixjson`: parsers for the output of nix commands
 
 pub mod cache;
 pub mod nixjson;

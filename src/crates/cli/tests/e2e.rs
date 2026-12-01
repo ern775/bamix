@@ -30,11 +30,17 @@ fn wait_until_executable(path: &Path) {
     panic!("{} stayed busy", path.display());
 }
 
+const PROGRAM: &str = "#!/bin/sh\necho \"built program, args: $*\"\ncat\n";
+
 fn fake_nix(dir: &Path, build_exit: i32) -> std::path::PathBuf {
+    fake_nix_with_program(dir, build_exit, PROGRAM)
+}
+
+fn fake_nix_with_program(dir: &Path, build_exit: i32, program: &str) -> std::path::PathBuf {
     let out = dir.join("out");
     std::fs::create_dir_all(out.join("bin")).unwrap();
     let prog = out.join("bin/hello");
-    std::fs::write(&prog, "#!/bin/sh\necho \"built program, args: $*\"\ncat\n").unwrap();
+    std::fs::write(&prog, program).unwrap();
     std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let out = out.display();
@@ -126,4 +132,85 @@ fn missing_spec_file_exits_2() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("failed to read"));
+}
+
+#[test]
+fn build_json_prints_the_outcome_on_stdout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nix = fake_nix(tmp.path(), 0);
+    let out = Command::new(env!("CARGO_BIN_EXE_bamix"))
+        .args(["build", JOB, "--json", "--nix-bin"])
+        .arg(&nix)
+        .arg("--work-dir")
+        .arg(tmp.path().join("work"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["status"], "succeeded");
+    assert_eq!(
+        json["out_path"],
+        tmp.path().join("out").display().to_string()
+    );
+}
+
+#[test]
+fn render_writes_the_generated_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out_dir = tmp.path().join("rendered");
+    let out = Command::new(env!("CARGO_BIN_EXE_bamix"))
+        .args(["render", JOB, "--out"])
+        .arg(&out_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let nix = std::fs::read_to_string(out_dir.join("default.nix")).unwrap();
+    assert!(nix.contains("pkgs.fetchgit") && nix.contains("pkgs.gnumake"));
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("build.sh"))
+            .unwrap()
+            .trim(),
+        "make"
+    );
+    assert!(out_dir.join("install.sh").exists());
+}
+
+#[test]
+fn spec_flags_are_rejected_for_job_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nix = fake_nix(tmp.path(), 0);
+    let out = Command::new(env!("CARGO_BIN_EXE_bamix"))
+        .args(["build", JOB, "--lib", "zlib", "--env", "A=b", "--nix-bin"])
+        .arg(&nix)
+        .arg("--work-dir")
+        .arg(tmp.path().join("work"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--env, --lib") || err.contains("--lib, --env"),
+        "{err}"
+    );
+    assert!(err.contains("repository URL"), "{err}");
+    assert!(
+        !tmp.path().join("work").exists(),
+        "nothing should have been built"
+    );
+}
+
+#[test]
+fn a_program_killed_by_a_signal_gives_128_plus_the_signal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nix = fake_nix_with_program(tmp.path(), 0, "#!/bin/sh\nkill -9 $$\n");
+    let out = bamix(tmp.path(), &nix).output().unwrap();
+    assert_eq!(out.status.code(), Some(137));
 }
