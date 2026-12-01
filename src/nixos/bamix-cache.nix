@@ -1,15 +1,11 @@
-# Bamix binary cache machine (NixOS): harmonia + a locked-down push user.
+# Binary cache machine: harmonia serves the store, and a restricted user accepts pushes.
+# Setup steps are in docs/cache-setup.md.
 #
-# The harmonia part is checked against the current nixpkgs module (option names, service
-# behaviour). The push path (forced-command ssh key + worker signature) is not tested yet.
-# See docs/cache-setup.md.
-#
-# Two separate keys are involved:
-#   - cache key  (secret stays on this machine): harmonia signs everything it serves with it;
-#                clients/workers put its PUBLIC half in `trusted-public-keys`.
-#   - worker key (secret stays on the build machine): workers sign results before pushing;
-#                this machine trusts its PUBLIC half so the daemon accepts the pushed paths
-#                without making the push user a `trusted-user`.
+# Two keys are involved:
+#   cache key  - secret stays on this machine. harmonia signs what it serves with it;
+#                clients put its public half in `trusted-public-keys`.
+#   worker key - secret stays on the build machine. Workers sign what they build, and this
+#                machine trusts the public half, so pushing needs no trusted-user.
 { config, pkgs, lib, ... }:
 let
   # Contents of worker.pub (nix-store --generate-binary-cache-key bamix-worker-1 ...)
@@ -18,23 +14,19 @@ let
   pushSshKey = "ssh-ed25519 REPLACE_WITH_bamix-push.pub bamix-worker";
 in
 {
-  # --- serving -------------------------------------------------------------------------
-  # Current nixpkgs names (the flat `services.harmonia.enable` / `.signKeyPaths` are renamed
-  # and only work with a warning). The service runs as a systemd DynamicUser and reads the
-  # key through LoadCredential, so the key file must stay root-owned (0600): do NOT chown it.
-  # It is socket-activated: harmonia.socket listens on port 5000 and the service starts on
-  # the first request.
+  # harmonia runs as a systemd DynamicUser and loads the key with LoadCredential, so the key
+  # file stays owned by root with mode 0600 and must not be chowned. The service is socket
+  # activated: harmonia.socket listens on port 5000 and the service starts on the first request.
   services.harmonia.cache.enable = true;
   services.harmonia.cache.signKeyPaths = [ "/var/lib/harmonia/cache-priv-key.pem" ];
 
-  # Plain HTTP, reachable only over Tailscale (the laptop's 100.x address). TLS (reverse
-  # proxy) is a Phase 11 item. Not on Tailscale? Use `networking.firewall.allowedTCPPorts`.
+  # Plain HTTP, open only on the Tailscale interface. Serving it elsewhere would need TLS
+  # in front; without Tailscale use `networking.firewall.allowedTCPPorts` instead.
   networking.firewall.interfaces."tailscale0".allowedTCPPorts = [ 5000 ];
 
-  # --- receiving pushes ----------------------------------------------------------------
   nix.settings.trusted-public-keys = [ workerPublicKey ];
 
-  services.openssh.enable = lib.mkDefault true; # keep whatever port you already use
+  services.openssh.enable = lib.mkDefault true; # keeps whatever port is already configured
 
   users.groups.bamix-push = { };
   users.users.bamix-push = {
@@ -43,8 +35,8 @@ in
     home = "/var/empty";
     shell = pkgs.bash; # sshd runs the forced command through the login shell
     openssh.authorizedKeys.keys = [
-      # `restrict` disables forwarding/pty; the forced command means this key can only
-      # speak the Nix daemon protocol, nothing else.
+      # `restrict` turns off forwarding and ptys. The forced command limits the key to the
+      # Nix daemon protocol.
       ''restrict,command="${config.nix.package}/bin/nix-daemon --stdio" ${pushSshKey}''
     ];
   };

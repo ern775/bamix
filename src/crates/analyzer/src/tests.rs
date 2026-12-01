@@ -226,8 +226,6 @@ fn symlinked_build_files_are_not_followed() {
     assert!(err.contains("no supported build system"), "{err}");
 }
 
-// ---- spec assembly -----------------------------------------------------------------
-
 fn fetched(analysis: std::result::Result<Analysis, String>) -> Fetched {
     Fetched {
         url: "https://github.com/lz4/lz4".into(),

@@ -22,9 +22,9 @@ pub trait Provider {
     fn plan(&self, f: &RepoFiles) -> Result<Planned>;
 }
 
-/// Priority order. First match wins; the others are reported as ambiguity notes.
-/// Language ecosystems that need vendored dependencies sit above Makefile because their
-/// Makefiles are usually thin wrappers around the network-hungry tool.
+/// Providers in priority order. The first match wins and the others are reported in a note.
+/// Ecosystems that need vendored dependencies come before Makefile, because their
+/// Makefiles are usually thin wrappers around a tool that needs network access.
 pub fn all() -> Vec<Box<dyn Provider>> {
     vec![
         Box::new(Meson),
@@ -75,8 +75,6 @@ fn has_target(text: &str, target: &str) -> bool {
             .unwrap_or(false)
     })
 }
-
-// ---------------------------------------------------------------------------------------
 
 struct Makefile;
 
@@ -136,8 +134,6 @@ impl Provider for Makefile {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-
 struct Autotools;
 
 impl Provider for Autotools {
@@ -174,8 +170,6 @@ impl Provider for Autotools {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-
 struct CMake;
 
 impl Provider for CMake {
@@ -208,8 +202,6 @@ impl Provider for CMake {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-
 struct Meson;
 
 impl Provider for Meson {
@@ -237,8 +229,6 @@ impl Provider for Meson {
         })
     }
 }
-
-// ---------------------------------------------------------------------------------------
 
 struct Unsupported {
     name: &'static str,

@@ -123,7 +123,8 @@ struct GroupGuard(Option<i32>);
 impl GroupGuard {
     fn kill(&mut self) {
         if let Some(pgid) = self.0.take() {
-            // SAFETY: plain syscall on a group id that `process_group(0)` gave our child.
+            // SAFETY: killpg only takes a group id, and this one was created for our child
+            // by `process_group(0)`.
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
         }
     }

@@ -16,7 +16,7 @@
         pkgs = import nixpkgs { inherit system; };
       in
       {
-        devShell =
+        devShells.default =
           with pkgs;
           mkShell {
             buildInputs = [
@@ -28,7 +28,6 @@
               rustfmt
               pre-commit
               rustPackages.clippy
-              sqlite
             ];
             RUST_SRC_PATH = rustPlatform.rustLibSrc;
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [

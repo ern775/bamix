@@ -1,8 +1,8 @@
 //! Renders a validated `JobSpec` into `default.nix` plus phase scripts.
 //!
-//! Safety rules: strings embedded in Nix go through `nix_string`; env values embedded in
-//! shell go through `shell_quote`; user scripts are never spliced into Nix source, they are
-//! read from files with `builtins.readFile`.
+//! Strings embedded in Nix go through `nix_string` and env values embedded in shell through
+//! `shell_quote`. User scripts are read from files with `builtins.readFile` and never
+//! spliced into the Nix source.
 
 use anyhow::Result;
 
@@ -196,8 +196,8 @@ mod tests {
                 .starts_with("export CFLAGS='-O2 -DNAME='\\''x y'\\''; rm -rf /'\n")
         );
         assert!(out.install_sh.starts_with("export CFLAGS="));
-        // `__noChroot` is a legal shell identifier; as an exported variable it is harmless,
-        // whereas as a derivation attribute it would disable the sandbox.
+        // `__noChroot` is a valid shell identifier. As an exported variable it does nothing;
+        // as a derivation attribute it would turn the sandbox off.
         s.env.insert("__noChroot".into(), "1".into());
         let out = render(&s).unwrap();
         assert!(!out.default_nix.contains("__noChroot"));

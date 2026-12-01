@@ -80,7 +80,7 @@ enum Cmd {
     },
 }
 
-/// Flags that shape the frozen spec (ignored when the target is an existing job.yaml).
+/// Flags that shape the frozen spec. They only apply when the target is a repository URL.
 #[derive(Args, Clone, Default)]
 struct SpecArgs {
     /// Branch, tag or full commit hash (default: the remote's HEAD)

@@ -25,7 +25,7 @@ impl BuildPlan {
     }
 }
 
-/// A dependency we guess from build files. Shown to the user, only added on request.
+/// A dependency guessed from build files. It is shown to the user and only added on request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepHint {
     pub attr: String,

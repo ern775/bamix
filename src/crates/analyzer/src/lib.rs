@@ -1,7 +1,7 @@
-//! Build-system analyzer: repository URL in, frozen `JobSpec` out (Phase 5).
+//! Turns a repository URL into a frozen `JobSpec`.
 //!
-//! Runs at submit time, never at build time. The result is a plain spec the user can read,
-//! edit and commit; nothing here influences a build after the spec is frozen.
+//! This runs when a job is created. The spec it produces is plain data that can be read,
+//! edited and committed, and nothing here influences the build once the spec exists.
 
 mod files;
 mod hints;

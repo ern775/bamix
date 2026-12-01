@@ -1,5 +1,5 @@
-//! Guesses nixpkgs attributes from tokens in build files. Crude on purpose: the output is
-//! a suggestion list for a human, never applied silently.
+//! Guesses nixpkgs attributes from tokens in build files. The matching is deliberately
+//! simple: the result is a list of suggestions to review, and is only applied on request.
 
 use crate::plan::DepHint;
 
