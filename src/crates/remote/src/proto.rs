@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u32 = 1;
-const MAX_MESSAGE: u64 = 4096;
+pub const MAX_REQUEST: u64 = 2 * 1024 * 1024;
+pub const MAX_REPLY: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub struct Request {
@@ -43,11 +44,12 @@ pub async fn send<T: Serialize>(to: &mut (impl AsyncWrite + Unpin), message: &T)
     Ok(())
 }
 
-pub async fn receive<T: DeserializeOwned>(from: &mut (impl AsyncRead + Unpin)) -> Result<T> {
+pub async fn receive<T: DeserializeOwned>(
+    from: &mut (impl AsyncBufRead + Unpin),
+    limit: u64,
+) -> Result<T> {
     let mut line = Vec::new();
-    BufReader::new(from.take(MAX_MESSAGE))
-        .read_until(b'\n', &mut line)
-        .await?;
+    from.take(limit).read_until(b'\n', &mut line).await?;
     if line.last() != Some(&b'\n') {
         bail!("connection closed or message too long");
     }

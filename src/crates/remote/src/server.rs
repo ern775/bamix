@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use pairing::WorkerState;
+use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
@@ -59,8 +60,8 @@ pub async fn serve(listener: TcpListener, state: WorkerState, name: String) -> R
 }
 
 async fn handle(stream: TcpStream, acceptor: TlsAcceptor, worker: Arc<Worker>) -> Result<()> {
-    let mut stream = acceptor.accept(stream).await?;
-    let request: Request = proto::receive(&mut stream).await?;
+    let mut stream = BufReader::new(acceptor.accept(stream).await?);
+    let request: Request = proto::receive(&mut stream, proto::MAX_REQUEST).await?;
     let response = answer(&worker, request).unwrap_or_else(|e| Response::Error {
         message: format!("{e:#}"),
     });

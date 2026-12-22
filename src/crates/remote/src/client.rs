@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use pairing::{CODE_PIN_LEN, Record, with_default_port};
 use sha2::{Digest, Sha256};
+use tokio::io::BufReader;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
@@ -103,7 +104,7 @@ async fn exchange(address: &str, pin: &str, op: Op) -> Result<(Response, String)
             op,
         };
         proto::send(&mut stream, &request).await?;
-        proto::receive::<Response>(&mut stream).await
+        proto::receive::<Response>(&mut BufReader::new(stream), proto::MAX_REPLY).await
     };
     let response = tokio::time::timeout(EXCHANGE_TIMEOUT, talk)
         .await
