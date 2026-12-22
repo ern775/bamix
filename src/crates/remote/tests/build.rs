@@ -20,7 +20,12 @@ DIR='@DIR@'
 case "$*" in
   *generate-secret*) echo bamix-t:c2VjcmV0 ;;
   *convert-secret*) echo bamix-t:cHVibGlj ;;
-  *path-info*) echo '{"/nix/store/bbb-out":{"narSize":10,"references":[]}}' ;;
+  *dump-path*) printf 'nar bytes' ;;
+  *" copy "*)
+    url=$(echo "$*" | sed 's/.*--from \([^ ]*\) .*/\1/')
+    curl -sf "$url/@HASH@.narinfo" > "$DIR/narinfo" && curl -sf "$url/nar/@HASH@.nar" > "$DIR/nar" ;;
+  *path-info*) echo '{"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-out":{"narHash":"sha256-x","narSize":9,"references":[]}}' ;;
+  *" build /nix/store/"*) ;;
   *" build "*)
     while [ "$1" != -f ]; do shift; done
     echo "compiling" >&2
@@ -28,10 +33,11 @@ case "$*" in
       echo $$ > "$DIR/hanging.pid"
       exec sleep 60
     fi
-    echo '[{"drvPath":"/nix/store/aaa.drv","outputs":{"out":"/nix/store/bbb-out"}}]' ;;
+    echo '[{"drvPath":"/nix/store/aaa.drv","outputs":{"out":"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-out"}}]' ;;
 esac
 "#
-    .replace("@DIR@", &dir.display().to_string());
+    .replace("@DIR@", &dir.display().to_string())
+    .replace("@HASH@", &"b".repeat(32));
     let path = dir.join("nix");
     std::fs::write(&path, script).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -90,7 +96,10 @@ async fn streams_the_log_and_returns_the_outcome() {
     let BuildOutcome::Succeeded(ok) = outcome else {
         panic!("{outcome:?}");
     };
-    assert_eq!(ok.out_path, "/nix/store/bbb-out");
+    assert_eq!(
+        ok.out_path,
+        "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-out"
+    );
     assert_eq!(lines, ["compiling"]);
 }
 
@@ -142,4 +151,33 @@ async fn one_job_at_a_time_and_leaving_cancels() {
     assert!(matches!(outcome, BuildOutcome::Succeeded(_)));
     let process = format!("/proc/{}/stat", pid.trim());
     until(|| std::fs::read_to_string(&process).map_or(true, |s| s.contains(") Z "))).await;
+}
+
+#[tokio::test]
+async fn fetches_only_what_was_built_for_a_client() {
+    let tmp = tempfile::tempdir().unwrap();
+    let record = start(tmp.path()).await;
+    let nix = tmp.path().join("nix");
+    let link = tmp.path().join("result");
+    let out = format!("/nix/store/{}-out", "b".repeat(32));
+
+    let early = remote::fetch(&record, &out, &nix, &link).await;
+    assert!(early.is_err(), "served a path no job produced");
+
+    remote::build(&record, &job("hello"), LIMIT, |_| {})
+        .await
+        .unwrap();
+    let stranger = Record {
+        token: "0".repeat(64),
+        ..record.clone()
+    };
+    assert!(remote::fetch(&stranger, &out, &nix, &link).await.is_err());
+
+    remote::fetch(&record, &out, &nix, &link).await.unwrap();
+    let narinfo = std::fs::read_to_string(tmp.path().join("narinfo")).unwrap();
+    assert!(
+        narinfo.starts_with(&format!("StorePath: {out}\n")),
+        "{narinfo}"
+    );
+    assert_eq!(std::fs::read(tmp.path().join("nar")).unwrap(), b"nar bytes");
 }
