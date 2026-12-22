@@ -11,6 +11,7 @@ path = "src/main.rs"
 common = { path = "../common" }
 analyzer = { path = "../analyzer" }
 worker = { path = "../worker" }
+pairing = { path = "../pairing" }
 anyhow = "1.0.104"
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"

@@ -1,6 +1,7 @@
 //! `bamix`: freezes a build spec for a public git repository, builds it with Nix on this
 //! machine and can run the result.
 
+mod pair;
 mod run;
 
 use std::collections::BTreeMap;
@@ -54,6 +55,21 @@ enum Cmd {
         /// Print the outcome as JSON on stdout (progress and logs stay on stderr)
         #[arg(long)]
         json: bool,
+    },
+    /// Manage this machine as a worker.
+    Worker {
+        #[command(subcommand)]
+        cmd: pair::WorkerCmd,
+        /// Where the worker keeps its keys (default: ~/.local/state/bamix/worker)
+        #[arg(long, global = true)]
+        state_dir: Option<PathBuf>,
+        #[arg(long, global = true, default_value = "nix")]
+        nix_bin: PathBuf,
+    },
+    /// Manage the workers this machine may use.
+    Machine {
+        #[command(subcommand)]
+        cmd: pair::MachineCmd,
     },
     /// Write the Nix expression and phase scripts generated for a job.yaml, without building.
     Render {
@@ -351,6 +367,18 @@ fn exit_status_code(status: ExitStatus) -> u8 {
 
 async fn real_main() -> Result<ExitCode> {
     match Cli::parse().cmd {
+        Cmd::Worker {
+            cmd,
+            state_dir,
+            nix_bin,
+        } => {
+            pair::worker(cmd, state_dir, &nix_bin)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Machine { cmd } => {
+            pair::machine(cmd)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Analyze {
             url,
             spec,
