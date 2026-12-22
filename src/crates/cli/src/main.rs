@@ -11,7 +11,7 @@ use std::process::{ExitCode, ExitStatus};
 use std::time::Duration;
 
 use analyzer::{FetchOptions, SpecOptions};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use common::{JobSpec, NixpkgsPin};
 use pairing::{Machines, Record, default_machines_file};
@@ -53,7 +53,7 @@ enum Cmd {
         spec: SpecArgs,
         #[command(flatten)]
         build: BuildArgs,
-        /// Build on this paired worker (name or address); the result stays there
+        /// Build on this paired worker (name or address) and fetch the result to ./result
         #[arg(
             long,
             conflicts_with_all = [
@@ -351,6 +351,16 @@ async fn build_on(record: &Record, spec: &JobSpec, b: &BuildArgs) -> Result<Buil
     .await
 }
 
+async fn fetch_result(record: &Record, out_path: &str, nix_bin: &Path) -> Result<()> {
+    eprintln!("\n== fetching from {} ==", record.name);
+    let link = Path::new("result");
+    remote::fetch(record, out_path, nix_bin, link)
+        .await
+        .with_context(|| pair::trust_hint(record))?;
+    eprintln!("result:  ./result -> {out_path}");
+    Ok(())
+}
+
 fn report(outcome: &BuildOutcome) {
     match outcome {
         BuildOutcome::Succeeded(s) => {
@@ -462,11 +472,8 @@ async fn real_main() -> Result<ExitCode> {
                 None => self::build(&frozen, &b).await?,
             };
             report(&outcome);
-            if let (Some(record), BuildOutcome::Succeeded(_)) = (&record, &outcome) {
-                eprintln!(
-                    "on:      {} (fetching results is not supported yet)",
-                    record.name
-                );
+            if let (Some(record), BuildOutcome::Succeeded(ok)) = (&record, &outcome) {
+                fetch_result(record, &ok.out_path, &b.nix_bin).await?;
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);

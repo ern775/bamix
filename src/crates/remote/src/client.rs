@@ -84,7 +84,11 @@ impl ServerCertVerifier for Pinned {
 
 /// Opens a connection to the worker, sends the request and returns the stream with the
 /// certificate's full fingerprint.
-async fn connect(address: &str, pin: &str, op: Op) -> Result<(TlsStream<TcpStream>, String)> {
+pub(crate) async fn connect(
+    address: &str,
+    pin: &str,
+    op: Op,
+) -> Result<(TlsStream<TcpStream>, String)> {
     let verifier = Arc::new(Pinned {
         pin: pin.to_ascii_lowercase(),
         seen: OnceLock::new(),
@@ -117,7 +121,10 @@ async fn connect(address: &str, pin: &str, op: Op) -> Result<(TlsStream<TcpStrea
     Ok((stream, fingerprint))
 }
 
-async fn receive(from: &mut (impl AsyncBufRead + Unpin), wait: Duration) -> Result<Response> {
+pub(crate) async fn receive(
+    from: &mut (impl AsyncBufRead + Unpin),
+    wait: Duration,
+) -> Result<Response> {
     let response = timeout(wait, proto::receive(from, proto::MAX_REPLY))
         .await
         .map_err(|_| anyhow!("the worker did not answer in time"))?

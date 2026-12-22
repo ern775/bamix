@@ -2,10 +2,12 @@
 //! connection, each a line of JSON.
 
 mod client;
+mod fetch;
 mod job;
 mod proto;
 mod server;
 mod share;
 
 pub use client::{Progress, build, pair, ping};
+pub use fetch::fetch;
 pub use server::serve;

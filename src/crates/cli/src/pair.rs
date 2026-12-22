@@ -130,6 +130,15 @@ pub async fn daemon(args: DaemonArgs, state_dir: Option<PathBuf>, nix_bin: &Path
     }
 }
 
+/// What a user who is not a Nix `trusted-user` needs before results can be fetched.
+pub fn trust_hint(record: &Record) -> String {
+    format!(
+        "if nix reports a missing signature and you are not in `trusted-users`, add this to the \
+         Nix configuration:\n  extra-trusted-public-keys = {}",
+        record.public_key
+    )
+}
+
 pub async fn pair(args: PairArgs) -> Result<()> {
     let client = match args.client {
         Some(c) => c,
@@ -137,8 +146,10 @@ pub async fn pair(args: PairArgs) -> Result<()> {
     };
     let record = remote::pair(&args.address, &args.code, &client, args.name.as_deref()).await?;
     let (name, address) = (record.name.clone(), record.address.clone());
+    let hint = trust_hint(&record);
     Machines::new(default_machines_file()?).add(record)?;
     eprintln!("paired with {name} ({address})");
+    eprintln!("note: {hint}");
     Ok(())
 }
 
@@ -185,8 +196,10 @@ pub async fn machine(cmd: MachineCmd) -> Result<()> {
             };
             let record: Record = serde_json::from_str(&text).context("not a worker record")?;
             let (name, address) = (record.name.clone(), record.address.clone());
+            let hint = trust_hint(&record);
             machines.add(record)?;
             eprintln!("added {name} ({address})");
+            eprintln!("note: {hint}");
         }
         MachineCmd::List => {
             for r in machines.list()? {
