@@ -2,11 +2,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use common::{BuildOutcome, JobSpec};
 use pairing::{CODE_PIN_LEN, Record, with_default_port};
 use sha2::{Digest, Sha256};
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufRead, BufReader};
 use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
@@ -17,7 +20,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::version::TLS13;
 use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
 
-use crate::proto::{self, Op, Request, Response};
+use crate::proto::{self, HEARTBEAT, Op, Request, Response, SILENCE};
 
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -79,8 +82,9 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-/// Sends one request and returns the response with the certificate's full fingerprint.
-async fn exchange(address: &str, pin: &str, op: Op) -> Result<(Response, String)> {
+/// Opens a connection to the worker, sends the request and returns the stream with the
+/// certificate's full fingerprint.
+async fn connect(address: &str, pin: &str, op: Op) -> Result<(TlsStream<TcpStream>, String)> {
     let verifier = Arc::new(Pinned {
         pin: pin.to_ascii_lowercase(),
         seen: OnceLock::new(),
@@ -91,7 +95,7 @@ async fn exchange(address: &str, pin: &str, op: Op) -> Result<(Response, String)
         .dangerous()
         .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();
-    let talk = async {
+    let open = async {
         let tcp = TcpStream::connect(address)
             .await
             .with_context(|| format!("cannot connect to {address}"))?;
@@ -104,16 +108,81 @@ async fn exchange(address: &str, pin: &str, op: Op) -> Result<(Response, String)
             op,
         };
         proto::send(&mut stream, &request).await?;
-        proto::receive::<Response>(&mut BufReader::new(stream), proto::MAX_REPLY).await
+        anyhow::Ok(stream)
     };
-    let response = tokio::time::timeout(EXCHANGE_TIMEOUT, talk)
+    let stream = timeout(EXCHANGE_TIMEOUT, open)
         .await
         .map_err(|_| anyhow!("{address} did not answer in time"))??;
+    let fingerprint = verifier.seen.get().context("no certificate seen")?.clone();
+    Ok((stream, fingerprint))
+}
+
+async fn receive(from: &mut (impl AsyncBufRead + Unpin), wait: Duration) -> Result<Response> {
+    let response = timeout(wait, proto::receive(from, proto::MAX_REPLY))
+        .await
+        .map_err(|_| anyhow!("the worker did not answer in time"))?
+        .context("lost the connection to the worker")?;
     if let Response::Error { message } = response {
         bail!("worker: {message}");
     }
-    let fingerprint = verifier.seen.get().context("no certificate seen")?.clone();
+    Ok(response)
+}
+
+/// Sends one request and returns the response with the certificate's full fingerprint.
+async fn exchange(address: &str, pin: &str, op: Op) -> Result<(Response, String)> {
+    let (stream, fingerprint) = connect(address, pin, op).await?;
+    let response = receive(&mut BufReader::new(stream), EXCHANGE_TIMEOUT).await?;
     Ok((response, fingerprint))
+}
+
+/// What a worker reports while a build is under way.
+pub enum Progress {
+    /// Another job is running; this one starts after it.
+    Queued,
+    Log(String),
+}
+
+/// Builds `spec` on a paired worker. The result stays there. Dropping the future, or ending
+/// the process, cancels the build.
+pub async fn build(
+    record: &Record,
+    spec: &JobSpec,
+    limit: Duration,
+    mut progress: impl FnMut(Progress),
+) -> Result<BuildOutcome> {
+    let op = Op::Build {
+        token: record.token.clone(),
+        spec: Box::new(spec.clone()),
+        timeout_secs: limit.as_secs(),
+    };
+    let (stream, _) = connect(&record.address, &record.fingerprint, op).await?;
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+
+    let replies = async {
+        loop {
+            match receive(&mut reader, SILENCE).await? {
+                Response::Queued => progress(Progress::Queued),
+                Response::Log { line } => progress(Progress::Log(line)),
+                Response::Alive => {}
+                Response::Finished { outcome } => return Ok(*outcome),
+                _ => bail!("unexpected response"),
+            }
+        }
+    };
+    // A failed heartbeat is not reported here: reading the replies gives the better error.
+    let heartbeats = async {
+        loop {
+            sleep(HEARTBEAT).await;
+            if proto::send(&mut writer, &()).await.is_err() {
+                return std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        outcome = replies => outcome,
+        () = heartbeats => bail!("heartbeat stopped"),
+    }
 }
 
 /// Pairs with the worker at `address` using the code it printed. `name` overrides the name the

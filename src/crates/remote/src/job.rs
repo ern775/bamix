@@ -40,7 +40,10 @@ pub(crate) async fn run(
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
     let outcome = tokio::select! {
-        () = gone(&mut reader) => bail!("client went away; {} cancelled", spec.name),
+        () = gone(&mut reader) => {
+            eprintln!("client went away; {} cancelled", spec.name);
+            bail!("build cancelled");
+        }
         outcome = build(&mut writer, worker, spec, &opts) => outcome?,
     };
     Ok(Response::Finished {

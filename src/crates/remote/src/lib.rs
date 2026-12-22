@@ -6,5 +6,5 @@ mod job;
 mod proto;
 mod server;
 
-pub use client::{pair, ping};
+pub use client::{Progress, build, pair, ping};
 pub use server::serve;

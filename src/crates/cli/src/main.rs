@@ -1,5 +1,5 @@
 //! `bamix`: freezes a build spec for a public git repository, builds it with Nix on this
-//! machine and can run the result.
+//! machine or on a paired worker, and can run a local result.
 
 mod pair;
 mod run;
@@ -14,6 +14,7 @@ use analyzer::{FetchOptions, SpecOptions};
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use common::{JobSpec, NixpkgsPin};
+use pairing::{Machines, Record, default_machines_file};
 use tokio::sync::mpsc;
 use worker::cache::CacheConfig;
 use worker::runner::{BuildOutcome, RunOptions, run_job};
@@ -44,7 +45,7 @@ enum Cmd {
         #[arg(long, default_value = "nix")]
         nix_bin: PathBuf,
     },
-    /// Build a repository URL or a job.yaml on this machine.
+    /// Build a repository URL or a job.yaml, here or on a paired worker.
     Build {
         /// https:// URL or path to a job.yaml
         target: String,
@@ -52,6 +53,18 @@ enum Cmd {
         spec: SpecArgs,
         #[command(flatten)]
         build: BuildArgs,
+        /// Build on this paired worker (name or address); the result stays there
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "cache_uri",
+                "signing_key",
+                "work_dir",
+                "keep_workdir",
+                "no_sandbox_check"
+            ]
+        )]
+        machine: Option<String>,
         /// Print the outcome as JSON on stdout (progress and logs stay on stderr)
         #[arg(long)]
         json: bool,
@@ -328,6 +341,16 @@ async fn build(spec: &JobSpec, b: &BuildArgs) -> Result<BuildOutcome> {
     outcome
 }
 
+async fn build_on(record: &Record, spec: &JobSpec, b: &BuildArgs) -> Result<BuildOutcome> {
+    eprintln!("== building on {} ==", record.name);
+    let limit = Duration::from_secs(b.timeout_secs);
+    remote::build(record, spec, limit, |progress| match progress {
+        remote::Progress::Queued => eprintln!("waiting for another job to finish ..."),
+        remote::Progress::Log(line) => eprintln!("| {line}"),
+    })
+    .await
+}
+
 fn report(outcome: &BuildOutcome) {
     match outcome {
         BuildOutcome::Succeeded(s) => {
@@ -426,11 +449,25 @@ async fn real_main() -> Result<ExitCode> {
             target,
             spec,
             build: b,
+            machine,
             json,
         } => {
+            // Looked up first, so a mistyped name fails before the repository is analyzed.
+            let record = machine
+                .map(|m| Machines::new(default_machines_file()?).find(&m))
+                .transpose()?;
             let frozen = load_spec(&target, &spec, &b.nix_bin)?;
-            let outcome = self::build(&frozen, &b).await?;
+            let outcome = match &record {
+                Some(record) => build_on(record, &frozen, &b).await?,
+                None => self::build(&frozen, &b).await?,
+            };
             report(&outcome);
+            if let (Some(record), BuildOutcome::Succeeded(_)) = (&record, &outcome) {
+                eprintln!(
+                    "on:      {} (fetching results is not supported yet)",
+                    record.name
+                );
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             }
