@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -16,10 +17,22 @@ use crate::record::{Record, check_name};
 /// SHA-256 of each client's token. The tokens themselves are not kept.
 type Clients = BTreeMap<String, String>;
 
+const CODE_LIFETIME: Duration = Duration::from_secs(600);
+/// Hex characters of the certificate fingerprint carried in a pairing code (128 bits).
+pub const CODE_PIN_LEN: usize = 32;
+
+/// The one outstanding pairing code. A new one replaces it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Code {
+    secret_hash: String,
+    expires: u64,
+}
+
 pub struct WorkerState {
     dir: PathBuf,
     public_key: String,
     fingerprint: String,
+    tls: Tls,
 }
 
 impl WorkerState {
@@ -27,31 +40,79 @@ impl WorkerState {
     pub fn open(dir: &Path, nix_bin: &Path) -> Result<Self> {
         let _lock = lock_dir(dir)?;
         let public_key = signing_key(dir, nix_bin)?;
-        let fingerprint = certificate(dir)?;
+        let tls = certificate(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             public_key,
-            fingerprint,
+            fingerprint: hex(&Sha256::digest(&tls.cert)),
+            tls,
         })
+    }
+
+    pub fn public_key(&self) -> &str {
+        &self.public_key
+    }
+
+    /// DER certificate and PKCS#8 private key.
+    pub fn tls(&self) -> (&[u8], &[u8]) {
+        (&self.tls.cert, &self.tls.key)
+    }
+
+    /// Creates a single-use code that lets one client pair.
+    pub fn new_code(&self) -> Result<String> {
+        let secret = hex(&random::<8>()?);
+        let code = Code {
+            secret_hash: digest(&secret),
+            expires: (now()? + CODE_LIFETIME).as_secs(),
+        };
+        let _lock = lock_dir(&self.dir)?;
+        write_private(&self.dir.join("code.json"), &serde_json::to_vec(&code)?)?;
+        Ok(format!("{}-{secret}", &self.fingerprint[..CODE_PIN_LEN]))
+    }
+
+    /// Exchanges the secret part of a pairing code for a token. `None` if it is wrong,
+    /// expired or already used.
+    pub fn redeem(&self, secret: &str, client: &str) -> Result<Option<String>> {
+        check_name(client)?;
+        let _lock = lock_dir(&self.dir)?;
+        let file = self.dir.join("code.json");
+        let Some(text) = read_optional(&file)? else {
+            return Ok(None);
+        };
+        let code: Code = serde_json::from_str(&text).context("invalid code.json")?;
+        if code.expires < now()?.as_secs() || code.secret_hash != digest(secret) {
+            return Ok(None);
+        }
+        std::fs::remove_file(&file)?;
+        self.issue(client).map(Some)
+    }
+
+    pub fn is_token(&self, token: &str) -> Result<bool> {
+        let hash = digest(token);
+        Ok(clients(&self.dir)?.values().any(|h| *h == hash))
+    }
+
+    /// The caller holds the directory lock.
+    fn issue(&self, client: &str) -> Result<String> {
+        let token = hex(&random::<32>()?);
+        let mut clients = clients(&self.dir)?;
+        clients.insert(client.to_string(), digest(&token));
+        save_clients(&self.dir, &clients)?;
+        Ok(token)
     }
 
     /// Issues a token for `client`, replacing any earlier one, and returns the record to give
     /// to that client.
     pub fn export(&self, client: &str, name: &str, address: &str) -> Result<Record> {
         check_name(client)?;
-        let token = hex(&random::<32>()?);
-        let record = Record::new(
+        let _lock = lock_dir(&self.dir)?;
+        Record::new(
             name.to_string(),
             address,
             self.fingerprint.clone(),
             self.public_key.clone(),
-            token.clone(),
-        )?;
-        let _lock = lock_dir(&self.dir)?;
-        let mut clients = clients(&self.dir)?;
-        clients.insert(client.to_string(), hex(&Sha256::digest(token.as_bytes())));
-        save_clients(&self.dir, &clients)?;
-        Ok(record)
+            self.issue(client)?,
+        )
     }
 
     pub fn clients(&self) -> Result<Vec<String>> {
@@ -66,6 +127,14 @@ impl WorkerState {
         }
         save_clients(&self.dir, &clients)
     }
+}
+
+fn digest(secret: &str) -> String {
+    hex(&Sha256::digest(secret.as_bytes()))
+}
+
+fn now() -> Result<Duration> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?)
 }
 
 fn clients(dir: &Path) -> Result<Clients> {
@@ -114,9 +183,9 @@ fn nix_key(nix_bin: &Path, args: &[&str], stdin: Option<&Path>) -> Result<String
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
 
-/// Returns the certificate fingerprint. Key and certificate share one file, so they cannot
+/// Key and certificate share one file, so they cannot
 /// get out of step. Clients pin the certificate, so its names are never checked.
-fn certificate(dir: &Path) -> Result<String> {
+fn certificate(dir: &Path) -> Result<Tls> {
     let file = dir.join("tls.json");
     let tls: Tls = match read_optional(&file)? {
         Some(text) => serde_json::from_str(&text).context("invalid tls.json")?,
@@ -131,7 +200,7 @@ fn certificate(dir: &Path) -> Result<String> {
             tls
         }
     };
-    Ok(hex(&Sha256::digest(&tls.cert)))
+    Ok(tls)
 }
 
 /// DER encoded.

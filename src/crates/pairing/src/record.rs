@@ -23,7 +23,7 @@ pub struct Record {
 }
 
 impl Record {
-    pub(crate) fn new(
+    pub fn new(
         name: String,
         address: &str,
         fingerprint: String,
@@ -77,7 +77,7 @@ impl Record {
     }
 }
 
-pub(crate) fn check_name(name: &str) -> Result<()> {
+pub fn check_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 100
         && name

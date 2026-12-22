@@ -2,11 +2,45 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::Subcommand;
-use pairing::{Machines, Record, WorkerState, default_machines_file, default_worker_dir};
+use clap::{Args, Subcommand};
+use pairing::{
+    DEFAULT_PORT, Machines, Record, WorkerState, check_name, default_machines_file,
+    default_worker_dir,
+};
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+use worker::runner::{RunOptions, preflight_sandbox};
+
+#[derive(Args)]
+pub struct DaemonArgs {
+    /// Address to listen on
+    #[arg(long, default_value_t = format!("[::]:{DEFAULT_PORT}"))]
+    listen: String,
+    /// Name clients will know this worker by (default: the hostname)
+    #[arg(long = "name", id = "worker_name")]
+    name: Option<String>,
+    /// Skip the `sandbox = true` check (development only)
+    #[arg(long)]
+    no_sandbox_check: bool,
+}
+
+#[derive(Args)]
+pub struct PairArgs {
+    /// host or host:port of the worker
+    address: String,
+    code: String,
+    /// Name for the worker on this machine (default: its hostname)
+    #[arg(long)]
+    name: Option<String>,
+    /// Name for this machine on the worker (default: the hostname)
+    #[arg(long)]
+    client: Option<String>,
+}
 
 #[derive(Subcommand)]
 pub enum WorkerCmd {
+    /// Print a new single-use pairing code, valid for 10 minutes.
+    Code,
     /// Allow a client to use this worker. Prints a secret record for `bamix machine add`.
     Export {
         /// Name for the client, used to revoke it later
@@ -31,6 +65,8 @@ pub enum MachineCmd {
     Add { file: PathBuf },
     /// List paired workers.
     List,
+    /// Check that a paired worker is reachable.
+    Ping { machine: String },
     /// Forget a worker.
     Remove { name: String },
 }
@@ -41,12 +77,65 @@ fn hostname() -> Result<String> {
     Ok(name.trim().to_string())
 }
 
-pub fn worker(cmd: WorkerCmd, state_dir: Option<PathBuf>, nix_bin: &Path) -> Result<()> {
-    let dir = match state_dir {
-        Some(d) => d,
-        None => default_worker_dir()?,
+fn state_dir_or_default(dir: Option<PathBuf>) -> Result<PathBuf> {
+    match dir {
+        Some(d) => Ok(d),
+        None => default_worker_dir(),
+    }
+}
+
+fn print_code(state: &WorkerState) -> Result<()> {
+    println!(
+        "pairing code (single use, 10 minutes): {}",
+        state.new_code()?
+    );
+    println!("on the client: bamix pair <address of this machine> <code>");
+    Ok(())
+}
+
+pub async fn daemon(args: DaemonArgs, state_dir: Option<PathBuf>, nix_bin: &Path) -> Result<()> {
+    if !args.no_sandbox_check {
+        preflight_sandbox(&RunOptions {
+            nix_bin: nix_bin.to_path_buf(),
+            ..RunOptions::default()
+        })
+        .await?;
+    }
+    let name = match args.name {
+        Some(n) => n,
+        None => hostname()?,
     };
+    check_name(&name)?;
+    let state = WorkerState::open(&state_dir_or_default(state_dir)?, nix_bin)?;
+    let listener = TcpListener::bind(&args.listen)
+        .await
+        .with_context(|| format!("cannot listen on {}", args.listen))?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    println!("worker {name} listening on {}", listener.local_addr()?);
+    print_code(&state)?;
+    tokio::select! {
+        served = remote::serve(listener, state, name) => served,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+pub async fn pair(args: PairArgs) -> Result<()> {
+    let client = match args.client {
+        Some(c) => c,
+        None => hostname()?,
+    };
+    let record = remote::pair(&args.address, &args.code, &client, args.name.as_deref()).await?;
+    let (name, address) = (record.name.clone(), record.address.clone());
+    Machines::new(default_machines_file()?).add(record)?;
+    eprintln!("paired with {name} ({address})");
+    Ok(())
+}
+
+pub fn worker(cmd: WorkerCmd, state_dir: Option<PathBuf>, nix_bin: &Path) -> Result<()> {
+    let dir = state_dir_or_default(state_dir)?;
     match cmd {
+        WorkerCmd::Code => print_code(&WorkerState::open(&dir, nix_bin)?)?,
         WorkerCmd::Export {
             client,
             address,
@@ -72,7 +161,7 @@ pub fn worker(cmd: WorkerCmd, state_dir: Option<PathBuf>, nix_bin: &Path) -> Res
     Ok(())
 }
 
-pub fn machine(cmd: MachineCmd) -> Result<()> {
+pub async fn machine(cmd: MachineCmd) -> Result<()> {
     let machines = Machines::new(default_machines_file()?);
     match cmd {
         MachineCmd::Add { file } => {
@@ -93,6 +182,11 @@ pub fn machine(cmd: MachineCmd) -> Result<()> {
             for r in machines.list()? {
                 println!("{}\t{}", r.name, r.address);
             }
+        }
+        MachineCmd::Ping { machine } => {
+            let record = machines.find(&machine)?;
+            remote::ping(&record).await?;
+            eprintln!("{} is reachable", record.name);
         }
         MachineCmd::Remove { name } => {
             machines.remove(&name)?;

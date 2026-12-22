@@ -6,9 +6,9 @@ mod identity;
 mod machines;
 mod record;
 
-pub use identity::WorkerState;
+pub use identity::{CODE_PIN_LEN, WorkerState};
 pub use machines::Machines;
-pub use record::{DEFAULT_PORT, Record, with_default_port};
+pub use record::{DEFAULT_PORT, Record, check_name, with_default_port};
 
 use std::path::PathBuf;
 

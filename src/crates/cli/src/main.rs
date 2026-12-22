@@ -56,16 +56,22 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Manage this machine as a worker.
+    /// Run or manage this machine as a worker.
+    ///
+    /// Without a subcommand, run the worker daemon.
     Worker {
         #[command(subcommand)]
-        cmd: pair::WorkerCmd,
+        cmd: Option<pair::WorkerCmd>,
+        #[command(flatten)]
+        daemon: pair::DaemonArgs,
         /// Where the worker keeps its keys (default: ~/.local/state/bamix/worker)
         #[arg(long, global = true)]
         state_dir: Option<PathBuf>,
         #[arg(long, global = true, default_value = "nix")]
         nix_bin: PathBuf,
     },
+    /// Pair with a running worker, using the code it printed.
+    Pair(pair::PairArgs),
     /// Manage the workers this machine may use.
     Machine {
         #[command(subcommand)]
@@ -369,14 +375,22 @@ async fn real_main() -> Result<ExitCode> {
     match Cli::parse().cmd {
         Cmd::Worker {
             cmd,
+            daemon,
             state_dir,
             nix_bin,
         } => {
-            pair::worker(cmd, state_dir, &nix_bin)?;
+            match cmd {
+                Some(cmd) => pair::worker(cmd, state_dir, &nix_bin)?,
+                None => pair::daemon(daemon, state_dir, &nix_bin).await?,
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Pair(args) => {
+            pair::pair(args).await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Machine { cmd } => {
-            pair::machine(cmd)?;
+            pair::machine(cmd).await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Analyze {
