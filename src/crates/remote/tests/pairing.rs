@@ -36,7 +36,12 @@ async fn pair_once_then_ping_until_revoked() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let state = WorkerState::open(&dir, &nix).unwrap();
-    tokio::spawn(remote::serve(listener, state, "box".into()));
+    tokio::spawn(remote::serve(
+        listener,
+        state,
+        "box".into(),
+        Default::default(),
+    ));
 
     let pin = code.split_once('-').unwrap().0;
     let wrong_secret = format!("{pin}-0000000000000000");

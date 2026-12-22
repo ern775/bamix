@@ -688,6 +688,7 @@ name = "remote"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "common",
  "pairing",
  "serde",
  "serde_json",
@@ -695,6 +696,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "worker",
 ]
 
 [[package]]

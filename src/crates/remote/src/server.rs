@@ -1,29 +1,42 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use pairing::WorkerState;
+use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio_rustls::rustls::version::TLS13;
+use worker::runner::RunOptions;
 
+use crate::job;
 use crate::proto::{self, Op, Request, Response};
 
 const MAX_CONNECTIONS: usize = 64;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct Worker {
-    state: WorkerState,
+pub(crate) struct Worker {
+    pub(crate) state: WorkerState,
     name: String,
+    pub(crate) run: RunOptions,
+    /// Held by the one job that is building.
+    pub(crate) turn: Mutex<()>,
 }
 
-/// Answers clients until the future is dropped. `name` is what they will know this worker by.
-pub async fn serve(listener: TcpListener, state: WorkerState, name: String) -> Result<()> {
+/// Answers clients until the future is dropped, which also cancels their builds. `name` is
+/// what they will know this worker by and `run` is how it builds for them.
+pub async fn serve(
+    listener: TcpListener,
+    state: WorkerState,
+    name: String,
+    run: RunOptions,
+) -> Result<()> {
     let (cert, key) = state.tls();
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_protocol_versions(&[&TLS13])?
@@ -33,8 +46,14 @@ pub async fn serve(listener: TcpListener, state: WorkerState, name: String) -> R
             PrivatePkcs8KeyDer::from(key.to_vec()).into(),
         )?;
     let acceptor = TlsAcceptor::from(Arc::new(config));
-    let worker = Arc::new(Worker { state, name });
+    let worker = Arc::new(Worker {
+        state,
+        name,
+        run,
+        turn: Mutex::new(()),
+    });
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = JoinSet::new();
 
     loop {
         let slot = slots.clone().acquire_owned().await?;
@@ -47,12 +66,10 @@ pub async fn serve(listener: TcpListener, state: WorkerState, name: String) -> R
             }
         };
         let (acceptor, worker) = (acceptor.clone(), worker.clone());
-        tokio::spawn(async move {
-            let exchange = tokio::time::timeout(EXCHANGE_TIMEOUT, handle(stream, acceptor, worker));
-            match exchange.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("{peer}: {e:#}"),
-                Err(_) => eprintln!("{peer}: timed out"),
+        while connections.try_join_next().is_some() {}
+        connections.spawn(async move {
+            if let Err(e) = handle(stream, acceptor, worker).await {
+                eprintln!("{peer}: {e:#}");
             }
             drop(slot);
         });
@@ -60,13 +77,32 @@ pub async fn serve(listener: TcpListener, state: WorkerState, name: String) -> R
 }
 
 async fn handle(stream: TcpStream, acceptor: TlsAcceptor, worker: Arc<Worker>) -> Result<()> {
-    let mut stream = BufReader::new(acceptor.accept(stream).await?);
-    let request: Request = proto::receive(&mut stream, proto::MAX_REQUEST).await?;
-    let response = answer(&worker, request).unwrap_or_else(|e| Response::Error {
+    let read_request = async {
+        let mut stream = BufReader::new(acceptor.accept(stream).await?);
+        let request: Request = proto::receive(&mut stream, proto::MAX_REQUEST).await?;
+        anyhow::Ok((stream, request))
+    };
+    let (mut stream, request) = tokio::time::timeout(EXCHANGE_TIMEOUT, read_request)
+        .await
+        .context("timed out")??;
+
+    let response = match request.op {
+        Op::Build {
+            token,
+            spec,
+            timeout_secs,
+        } if request.version == proto::VERSION => {
+            job::run(&mut stream, &worker, &token, &spec, timeout_secs).await
+        }
+        _ => answer(&worker, request),
+    };
+    let response = response.unwrap_or_else(|e| Response::Error {
         message: format!("{e:#}"),
     });
-    proto::send(&mut stream, &response).await?;
-    tokio::io::AsyncWriteExt::shutdown(&mut stream).await?;
+    job::reply(&mut stream, &response).await?;
+    tokio::time::timeout(EXCHANGE_TIMEOUT, stream.shutdown())
+        .await
+        .context("timed out")??;
     Ok(())
 }
 
@@ -98,5 +134,6 @@ fn answer(worker: &Worker, request: Request) -> Result<Response> {
                 name: worker.name.clone(),
             })
         }
+        Op::Build { .. } => bail!("unexpected request"),
     }
 }

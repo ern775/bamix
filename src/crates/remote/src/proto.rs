@@ -1,10 +1,16 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result, bail};
+use common::{BuildOutcome, JobSpec};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAX_REQUEST: u64 = 2 * 1024 * 1024;
 pub const MAX_REPLY: u64 = 16 * 1024 * 1024;
+/// During a build each side sends something this often, and gives up after `SILENCE`.
+pub const HEARTBEAT: Duration = Duration::from_secs(10);
+pub const SILENCE: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
 pub struct Request {
@@ -16,8 +22,18 @@ pub struct Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Op {
-    Pair { secret: String, client: String },
-    Ping { token: String },
+    Pair {
+        secret: String,
+        client: String,
+    },
+    Ping {
+        token: String,
+    },
+    Build {
+        token: String,
+        spec: Box<JobSpec>,
+        timeout_secs: u64,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -30,6 +46,14 @@ pub enum Response {
     },
     Pong {
         name: String,
+    },
+    Queued,
+    Alive,
+    Log {
+        line: String,
+    },
+    Finished {
+        outcome: Box<BuildOutcome>,
     },
     Error {
         message: String,

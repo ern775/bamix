@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
@@ -9,6 +10,7 @@ use pairing::{
 };
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use worker::roots::GcRoots;
 use worker::runner::{RunOptions, preflight_sandbox};
 
 #[derive(Args)]
@@ -22,6 +24,9 @@ pub struct DaemonArgs {
     /// Skip the `sandbox = true` check (development only)
     #[arg(long)]
     no_sandbox_check: bool,
+    /// Longest a single build may take
+    #[arg(long, default_value_t = 3600)]
+    timeout_secs: u64,
 }
 
 #[derive(Args)]
@@ -94,19 +99,24 @@ fn print_code(state: &WorkerState) -> Result<()> {
 }
 
 pub async fn daemon(args: DaemonArgs, state_dir: Option<PathBuf>, nix_bin: &Path) -> Result<()> {
-    if !args.no_sandbox_check {
-        preflight_sandbox(&RunOptions {
-            nix_bin: nix_bin.to_path_buf(),
-            ..RunOptions::default()
-        })
-        .await?;
+    let mut run = RunOptions {
+        nix_bin: nix_bin.to_path_buf(),
+        timeout: Duration::from_secs(args.timeout_secs),
+        require_sandbox: !args.no_sandbox_check,
+        ..RunOptions::default()
+    };
+    if run.require_sandbox {
+        preflight_sandbox(&run).await?;
     }
     let name = match args.name {
         Some(n) => n,
         None => hostname()?,
     };
     check_name(&name)?;
-    let state = WorkerState::open(&state_dir_or_default(state_dir)?, nix_bin)?;
+    let dir = state_dir_or_default(state_dir)?;
+    let state = WorkerState::open(&dir, nix_bin)?;
+    let roots = GcRoots::open(&dir.join("roots"))?;
+    run.root_dir = Some(roots.dir().to_path_buf());
     let listener = TcpListener::bind(&args.listen)
         .await
         .with_context(|| format!("cannot listen on {}", args.listen))?;
@@ -114,7 +124,7 @@ pub async fn daemon(args: DaemonArgs, state_dir: Option<PathBuf>, nix_bin: &Path
     println!("worker {name} listening on {}", listener.local_addr()?);
     print_code(&state)?;
     tokio::select! {
-        served = remote::serve(listener, state, name) => served,
+        served = remote::serve(listener, state, name, run) => served,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = terminate.recv() => Ok(()),
     }

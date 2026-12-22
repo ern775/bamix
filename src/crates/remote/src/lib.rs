@@ -2,6 +2,7 @@
 //! connection, each a line of JSON.
 
 mod client;
+mod job;
 mod proto;
 mod server;
 
