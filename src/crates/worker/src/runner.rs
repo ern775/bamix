@@ -227,7 +227,7 @@ async fn run_streaming(
     })
 }
 
-fn nix_cmd(opts: &RunOptions, args: &[&str]) -> Command {
+pub(crate) fn nix_cmd(opts: &RunOptions, args: &[&str]) -> Command {
     let mut c = Command::new(&opts.nix_bin);
     c.args(["--extra-experimental-features", "nix-command"])
         .args(args);
@@ -381,19 +381,22 @@ async fn failure_report(
     }
 }
 
-/// Runtime closure of `out_path`, with sizes and signatures.
-async fn closure_of(opts: &RunOptions, out_path: &str) -> Result<Vec<common::ClosureEntry>> {
+/// `nix path-info --json` of `path`, with extra flags such as `-r`.
+pub(crate) async fn path_info(opts: &RunOptions, flags: &[&str], path: &str) -> Result<String> {
     // Newer nix warns, and will eventually refuse, `--json` without an explicit format;
     // older nix does not know `--json-format`.
-    let json = match nix_output(
-        opts,
-        &["path-info", "-r", "--json", "--json-format", "1", out_path],
-    )
-    .await
-    {
-        Ok(json) => json,
-        Err(_) => nix_output(opts, &["path-info", "-r", "--json", out_path]).await?,
-    };
+    let mut args = vec!["path-info", "--json"];
+    args.extend_from_slice(flags);
+    let versioned = [&args[..], &["--json-format", "1", path]].concat();
+    match nix_output(opts, &versioned).await {
+        Ok(json) => Ok(json),
+        Err(_) => nix_output(opts, &[&args[..], &[path]].concat()).await,
+    }
+}
+
+/// Runtime closure of `out_path`, with sizes and signatures.
+async fn closure_of(opts: &RunOptions, out_path: &str) -> Result<Vec<common::ClosureEntry>> {
+    let json = path_info(opts, &["-r"], out_path).await?;
     let closure = nixjson::parse_path_info(&json)?;
     if !closure.iter().any(|e| e.path == out_path) {
         bail!("closure does not contain the build output {out_path}");

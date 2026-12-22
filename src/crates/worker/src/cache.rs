@@ -6,7 +6,7 @@
 //! built. The cache machine accepts the paths because it trusts the worker's public key
 //! (see `nixos/bamix-cache.nix`), so the push user does not need to be a trusted user.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -25,6 +25,23 @@ pub struct CacheConfig {
 /// Paths signed per `nix store sign` call, to stay well below argument length limits.
 const SIGN_BATCH: usize = 100;
 
+pub async fn sign<'a>(
+    opts: &RunOptions,
+    key: &Path,
+    entries: impl Iterator<Item = &'a ClosureEntry>,
+) -> Result<()> {
+    let key = key.to_string_lossy();
+    let paths: Vec<&str> = entries.map(|e| e.path.as_str()).collect();
+    for batch in paths.chunks(SIGN_BATCH) {
+        let mut args = vec!["store", "sign", "--key-file", &key];
+        args.extend_from_slice(batch);
+        nix_output(opts, &args)
+            .await
+            .context("signing paths failed")?;
+    }
+    Ok(())
+}
+
 /// Signs the unsigned paths of `closure`, then copies `out_path` and its closure to the cache.
 pub async fn push(
     opts: &RunOptions,
@@ -41,20 +58,8 @@ pub async fn push(
     if !cfg.signing_key.is_file() {
         bail!("signing key not found: {}", cfg.signing_key.display());
     }
-    let key = cfg.signing_key.to_string_lossy();
-
-    let unsigned: Vec<&str> = closure
-        .iter()
-        .filter(|e| e.signatures.is_empty())
-        .map(|e| e.path.as_str())
-        .collect();
-    for batch in unsigned.chunks(SIGN_BATCH) {
-        let mut args = vec!["store", "sign", "--key-file", &key];
-        args.extend_from_slice(batch);
-        nix_output(opts, &args)
-            .await
-            .context("signing paths failed")?;
-    }
+    let unsigned = closure.iter().filter(|e| e.signatures.is_empty());
+    sign(opts, &cfg.signing_key, unsigned).await?;
     nix_output_timeout(
         opts,
         &["copy", "--to", &cfg.store_uri, out_path],

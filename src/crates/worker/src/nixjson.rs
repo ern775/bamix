@@ -88,6 +88,39 @@ pub fn parse_path_info(s: &str) -> Result<Vec<ClosureEntry>> {
     Ok(out)
 }
 
+/// `nix path-info --json` of one path -> its `.narinfo` text and NAR size.
+pub fn parse_narinfo(s: &str, url: &str, path: &str) -> Result<(String, u64)> {
+    let v: Value = serde_json::from_str(s).context("path-info output is not JSON")?;
+    let info = match &v {
+        Value::Array(items) => items.first(),
+        Value::Object(map) => map.values().next(),
+        _ => None,
+    }
+    .ok_or_else(|| anyhow!("path-info returned nothing for {path}"))?;
+    let hash = info.get("narHash").and_then(Value::as_str);
+    let size = info.get("narSize").and_then(Value::as_u64);
+    let (Some(hash), Some(size)) = (hash, size) else {
+        return Err(anyhow!("path-info has no NAR hash or size for {path}"));
+    };
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let references: Vec<String> = strings(info, "references").map(base).collect();
+    let mut text = format!(
+        "StorePath: {path}\nURL: {url}\nCompression: none\nNarHash: {hash}\nNarSize: {size}\n\
+         References: {}\n",
+        references.join(" ")
+    );
+    if let Some(deriver) = info.get("deriver").and_then(Value::as_str) {
+        text += &format!("Deriver: {}\n", base(deriver));
+    }
+    for signature in strings(info, "signatures") {
+        text += &format!("Sig: {signature}\n");
+    }
+    if let Some(ca) = info.get("ca").and_then(Value::as_str) {
+        text += &format!("CA: {ca}\n");
+    }
+    Ok((text, size))
+}
+
 /// Value of `sandbox` from `nix config show` / `nix show-config` text.
 pub fn parse_sandbox_setting(config: &str) -> Option<String> {
     config.lines().find_map(|l| {

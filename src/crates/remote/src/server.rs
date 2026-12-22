@@ -14,9 +14,11 @@ use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio_rustls::rustls::version::TLS13;
 use worker::runner::RunOptions;
+use worker::share::Shared;
 
 use crate::job;
 use crate::proto::{self, Op, Request, Response};
+use crate::share;
 
 const MAX_CONNECTIONS: usize = 64;
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,6 +29,7 @@ pub(crate) struct Worker {
     pub(crate) run: RunOptions,
     /// Held by the one job that is building.
     pub(crate) turn: Mutex<()>,
+    pub(crate) shared: Shared,
 }
 
 /// Answers clients until the future is dropped, which also cancels their builds. `name` is
@@ -51,6 +54,7 @@ pub async fn serve(
         name,
         run,
         turn: Mutex::new(()),
+        shared: Shared::default(),
     });
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut connections = JoinSet::new();
@@ -94,6 +98,17 @@ async fn handle(stream: TcpStream, acceptor: TlsAcceptor, worker: Arc<Worker>) -
         } if request.version == proto::VERSION => {
             job::run(&mut stream, &worker, &token, &spec, timeout_secs).await
         }
+        Op::PathInfo { token, hash } if request.version == proto::VERSION => {
+            share::path_info(&worker, &token, &hash).await
+        }
+        Op::Nar { token, hash } if request.version == proto::VERSION => {
+            match share::send_nar(&mut stream, &worker, &token, &hash).await {
+                // Bytes may already be on the wire, so only an early refusal is answered.
+                Ok(()) => return Ok(()),
+                Err(share::Refused::Before(e)) => Err(e),
+                Err(share::Refused::During(e)) => return Err(e),
+            }
+        }
         _ => answer(&worker, request),
     };
     let response = response.unwrap_or_else(|e| Response::Error {
@@ -134,6 +149,6 @@ fn answer(worker: &Worker, request: Request) -> Result<Response> {
                 name: worker.name.clone(),
             })
         }
-        Op::Build { .. } => bail!("unexpected request"),
+        Op::Build { .. } | Op::PathInfo { .. } | Op::Nar { .. } => bail!("unexpected request"),
     }
 }

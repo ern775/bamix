@@ -9,6 +9,7 @@ use serde::de::IgnoredAny;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval_at, timeout};
+use worker::cache::sign;
 use worker::runner::{RunOptions, run_job};
 
 use crate::proto::{self, HEARTBEAT, Response, SILENCE};
@@ -80,7 +81,16 @@ async fn build(
 
     eprintln!("building {}", spec.name);
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let job = run_job(spec, opts, Some(tx));
+    let job = async {
+        let outcome = run_job(spec, opts, Some(tx)).await?;
+        if let BuildOutcome::Succeeded(ok) = &outcome {
+            // All of it, so that the client needs to trust only this worker's key.
+            let key = worker.state.signing_key_file();
+            sign(opts, &key, ok.closure.iter()).await?;
+            worker.shared.add(&ok.closure);
+        }
+        anyhow::Ok(outcome)
+    };
     tokio::pin!(job);
     let mut outcome = loop {
         tokio::select! {

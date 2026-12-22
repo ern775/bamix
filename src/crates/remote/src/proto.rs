@@ -5,7 +5,7 @@ use common::{BuildOutcome, JobSpec};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_REQUEST: u64 = 2 * 1024 * 1024;
 pub const MAX_REPLY: u64 = 16 * 1024 * 1024;
 /// During a build each side sends something this often, and gives up after `SILENCE`.
@@ -34,6 +34,14 @@ pub enum Op {
         spec: Box<JobSpec>,
         timeout_secs: u64,
     },
+    PathInfo {
+        token: String,
+        hash: String,
+    },
+    Nar {
+        token: String,
+        hash: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +62,13 @@ pub enum Response {
     },
     Finished {
         outcome: Box<BuildOutcome>,
+    },
+    PathInfo {
+        narinfo: Option<String>,
+    },
+    /// Followed by `size` bytes of NAR.
+    Nar {
+        size: u64,
     },
     Error {
         message: String,

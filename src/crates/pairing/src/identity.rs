@@ -53,6 +53,10 @@ impl WorkerState {
         &self.public_key
     }
 
+    pub fn signing_key_file(&self) -> PathBuf {
+        self.dir.join("signing.secret")
+    }
+
     /// DER certificate and PKCS#8 private key.
     pub fn tls(&self) -> (&[u8], &[u8]) {
         (&self.tls.cert, &self.tls.key)
