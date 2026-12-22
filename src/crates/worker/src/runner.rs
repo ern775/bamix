@@ -41,6 +41,8 @@ pub struct RunOptions {
     /// Limit for copying the result to the cache.
     pub push_timeout: Duration,
     pub keep_workdir: bool,
+    /// Register each result as a GC root named after the job id. See `roots::GcRoots`.
+    pub root_dir: Option<PathBuf>,
     pub require_sandbox: bool,
     pub log_tail_lines: usize,
     /// Sign and push successful builds here before reporting them.
@@ -55,6 +57,7 @@ impl Default for RunOptions {
             timeout: Duration::from_secs(3600),
             push_timeout: Duration::from_secs(1800),
             keep_workdir: false,
+            root_dir: None,
             require_sandbox: true,
             log_tail_lines: 200,
             cache: None,
@@ -299,23 +302,21 @@ pub async fn run_job_as(
     let default_nix = work.path.join("default.nix");
 
     let started = Instant::now();
-    let cap = run_streaming(
-        nix_cmd(
-            opts,
-            &[
-                "build",
-                "-f",
-                &default_nix.to_string_lossy(),
-                "--json",
-                "--no-link",
-                "-L",
-            ],
-        ),
-        opts.timeout,
-        log.as_ref(),
-        opts.log_tail_lines,
-    )
-    .await?;
+    let mut build = nix_cmd(
+        opts,
+        &[
+            "build",
+            "-f",
+            &default_nix.to_string_lossy(),
+            "--json",
+            "-L",
+        ],
+    );
+    match &opts.root_dir {
+        Some(dir) => build.arg("--out-link").arg(dir.join(&job_id)),
+        None => build.arg("--no-link"),
+    };
+    let cap = run_streaming(build, opts.timeout, log.as_ref(), opts.log_tail_lines).await?;
     let build_secs = started.elapsed().as_secs_f64();
 
     if cap.timed_out || !cap.status.is_some_and(|s| s.success()) {

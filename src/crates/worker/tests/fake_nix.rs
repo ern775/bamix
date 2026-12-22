@@ -46,6 +46,7 @@ fn fake_nix(dir: &Path, mode: Mode) -> PathBuf {
 fn fake_nix_with(dir: &Path, mode: Mode, copy_cmd: &str) -> PathBuf {
     let calls = dir.join("calls.log").display().to_string();
     let pidfile = dir.join("child.pid").display().to_string();
+    let builds = dir.join("build.log").display().to_string();
     let build = match mode {
         Mode::Ok | Mode::AllSigned => {
             r#"echo "compiling..." >&2
@@ -103,6 +104,7 @@ case "$*" in
   *" path-info "*)
     echo '[{{"path":"/nix/store/bbb-hello-c","narSize":100,"references":["/nix/store/ccc-glibc"],"signatures":{hello_sigs}}},{{"path":"/nix/store/ccc-glibc","narSize":50,"references":[],"signatures":{glibc_sigs}}}]' ;;
   *" build "*)
+    echo "$*" >> "{builds}"
     {build}
     ;;
   *) echo "fake nix: unhandled: $*" >&2; exit 64 ;;
@@ -455,4 +457,25 @@ async fn nothing_is_signed_when_every_path_already_has_a_signature() {
     let lines: Vec<&str> = calls.lines().collect();
     assert_eq!(lines.len(), 1, "{calls}");
     assert!(lines[0].contains("copy --to"));
+}
+
+#[tokio::test]
+async fn results_are_rooted_only_when_a_root_dir_is_set() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut o = opts(tmp.path(), Mode::Ok);
+    run_job_as("plain".into(), &spec(), &o, None).await.unwrap();
+    o.root_dir = Some(tmp.path().join("roots"));
+    run_job_as("rooted".into(), &spec(), &o, None)
+        .await
+        .unwrap();
+
+    let calls = std::fs::read_to_string(tmp.path().join("build.log")).unwrap();
+    let calls: Vec<&str> = calls.lines().collect();
+    assert!(calls[0].ends_with("--no-link"), "{}", calls[0]);
+    let link = tmp.path().join("roots/rooted");
+    assert!(
+        calls[1].ends_with(&format!("--out-link {}", link.display())),
+        "{}",
+        calls[1]
+    );
 }
