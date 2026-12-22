@@ -33,6 +33,9 @@
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
               pkgs.stdenv.cc.cc
             ];
+            shellHook = ''
+              export PATH="$PWD/src/target/debug:$PATH"
+            '';
           };
       }
     );
