@@ -30,11 +30,7 @@ pub fn all() -> Vec<Box<dyn Provider>> {
         Box::new(Meson),
         Box::new(CMake),
         Box::new(Autotools),
-        Box::new(Unsupported {
-            name: "cargo",
-            markers: &["Cargo.toml"],
-            why: "Rust projects need their crates vendored with a fixed hash (not implemented yet)",
-        }),
+        Box::new(Cargo),
         Box::new(Unsupported {
             name: "go",
             markers: &["go.mod"],
@@ -226,6 +222,49 @@ impl Provider for Meson {
             },
             notes: vec![],
             hint_files: vec!["meson.build"],
+        })
+    }
+}
+
+struct Cargo;
+
+impl Provider for Cargo {
+    fn name(&self) -> &'static str {
+        "cargo"
+    }
+
+    fn detect(&self, f: &RepoFiles) -> bool {
+        f.has("Cargo.toml")
+    }
+
+    fn plan(&self, f: &RepoFiles) -> Result<Planned> {
+        let Some(lock) = f.read_override("Cargo.lock")? else {
+            bail!(
+                "detected a cargo project without a Cargo.lock; the crate versions and hashes \
+                 come from it, so commit one to the repository"
+            );
+        };
+        if lock.lines().any(|l| l.starts_with("source = \"git+")) {
+            bail!("Cargo.lock has git dependencies, which are not supported yet");
+        }
+        Ok(Planned {
+            plan: BuildPlan {
+                native_build_inputs: ["cargo", "rustc", "rustPlatform.cargoSetupHook"]
+                    .map(String::from)
+                    .to_vec(),
+                cargo_vendor: true,
+                build: "cargo build --release --locked --offline -j \"${NIX_BUILD_CORES:-1}\"\n"
+                    .into(),
+                // Copying, unlike `cargo install`, also works for a workspace.
+                install: "mkdir -p \"$PREFIX/bin\"\n\
+                          find target/release -maxdepth 1 -type f -executable ! -name '*.so' \
+                          -exec cp {} \"$PREFIX/bin/\" \\;\n\
+                          if [ -z \"$(ls -A \"$PREFIX/bin\")\" ]; then echo 'no program was built' >&2; exit 1; fi\n"
+                    .into(),
+                ..BuildPlan::default()
+            },
+            notes: vec![],
+            hint_files: vec!["Cargo.lock"],
         })
     }
 }

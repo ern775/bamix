@@ -138,7 +138,6 @@ fn priority_and_ambiguity_note() {
 #[test]
 fn unsupported_ecosystems_fail_with_a_way_forward() {
     for (marker, word) in [
-        ("Cargo.toml", "cargo"),
         ("go.mod", "go"),
         ("package.json", "node"),
         ("pyproject.toml", "python"),
@@ -327,4 +326,31 @@ fn analyze_url_requires_https() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("https://"));
+}
+
+#[test]
+fn cargo_plan_vendors_from_the_lock_file() {
+    let a = analyze(&[
+        ("Cargo.toml", ""),
+        ("Cargo.lock", "[[package]]\nname = \"openssl-sys\"\n"),
+        ("Makefile", "all:\n"),
+    ])
+    .unwrap();
+    assert_eq!(a.provider, "cargo");
+    assert!(a.plan.cargo_vendor);
+    assert!(
+        a.plan
+            .native_build_inputs
+            .contains(&"rustPlatform.cargoSetupHook".to_string())
+    );
+    assert!(a.hints.iter().any(|h| h.attr == "openssl"));
+}
+
+#[test]
+fn cargo_needs_a_lock_file_without_git_dependencies() {
+    let missing = analyze(&[("Cargo.toml", "")]).unwrap_err();
+    assert!(missing.to_string().contains("without a Cargo.lock"));
+    let git = "[[package]]\nsource = \"git+https://example.com/x#abc\"\n";
+    let err = analyze(&[("Cargo.toml", ""), ("Cargo.lock", git)]).unwrap_err();
+    assert!(err.to_string().contains("git dependencies"), "{err}");
 }
