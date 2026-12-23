@@ -3,6 +3,7 @@
 //! This runs when a job is created. The spec it produces is plain data that can be read,
 //! edited and committed, and nothing here influences the build once the spec exists.
 
+mod cargo;
 mod files;
 mod hints;
 mod plan;
@@ -101,6 +102,7 @@ pub struct Fetched {
     pub hash: String,
     /// `Err` holds the reason detection failed; manual overrides can still rescue it.
     pub analysis: std::result::Result<Analysis, String>,
+    pub cargo_git_hashes: BTreeMap<String, String>,
     pub notes: Vec<String>,
 }
 
@@ -120,13 +122,25 @@ pub fn fetch_and_analyze(
             "repository uses git submodules; they are NOT fetched, so the build may fail".into(),
         );
     }
-    let analysis = analyze_dir(tmp.path()).map_err(|e| format!("{e:#}"));
+    let mut cargo_git_hashes = BTreeMap::new();
+    let analysis = analyze_dir(tmp.path())
+        .and_then(|a| {
+            if a.plan.cargo_vendor {
+                let lock = RepoFiles::new(tmp.path())
+                    .read_override("Cargo.lock")?
+                    .context("cargo_vendor needs a Cargo.lock in the repository")?;
+                cargo_git_hashes = cargo::git_hashes(opts, &lock)?;
+            }
+            Ok(a)
+        })
+        .map_err(|e| format!("{e:#}"));
     let hash = source::hash_checkout(opts, tmp.path())?;
     Ok(Fetched {
         url: url.into(),
         rev,
         hash,
         analysis,
+        cargo_git_hashes,
         notes,
     })
 }
@@ -206,7 +220,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         native_build_inputs: plan.native_build_inputs,
         build_inputs: plan.build_inputs,
         cargo_vendor: plan.cargo_vendor,
-        cargo_git_hashes: BTreeMap::new(),
+        cargo_git_hashes: fetched.cargo_git_hashes.clone(),
         env: plan.env,
         configure: plan.configure,
         build: plan.build,

@@ -10,3 +10,4 @@ libc = "0.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = "1"
 tempfile = "3"
+toml = "1.2.3"

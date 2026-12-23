@@ -231,6 +231,7 @@ fn fetched(analysis: std::result::Result<Analysis, String>) -> Fetched {
         rev: "94171b0442a9ae8f1b9bfde58d05abcb377fbcbf".into(),
         hash: "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".into(),
         analysis,
+        cargo_git_hashes: BTreeMap::new(),
         notes: vec![],
     }
 }
@@ -347,10 +348,68 @@ fn cargo_plan_vendors_from_the_lock_file() {
 }
 
 #[test]
-fn cargo_needs_a_lock_file_without_git_dependencies() {
+fn cargo_needs_a_lock_file() {
     let missing = analyze(&[("Cargo.toml", "")]).unwrap_err();
     assert!(missing.to_string().contains("without a Cargo.lock"));
-    let git = "[[package]]\nsource = \"git+https://example.com/x#abc\"\n";
-    let err = analyze(&[("Cargo.toml", ""), ("Cargo.lock", git)]).unwrap_err();
-    assert!(err.to_string().contains("git dependencies"), "{err}");
+}
+
+/// Commits `files` to a new repository and returns it with its URL and commit.
+fn origin(files: &[(&str, &str)]) -> (tempfile::TempDir, String, String) {
+    let t = repo(files);
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(t.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "one"]);
+    let rev = git(&["rev-parse", "HEAD"]);
+    let url = format!("file://{}", t.path().display());
+    (t, url, rev)
+}
+
+fn fetch_project_depending_on(dependency: &[(&str, &str)]) -> Fetched {
+    let (_dep, dep_url, dep_rev) = origin(dependency);
+    let lock = format!(
+        "[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\nsource = \"git+{dep_url}#{dep_rev}\"\n"
+    );
+    let (_project, url, _) = origin(&[("Cargo.toml", ""), ("Cargo.lock", &lock)]);
+    let opts = FetchOptions {
+        allow_local: true,
+        ..FetchOptions::default()
+    };
+    fetch_and_analyze(&opts, &url, None).unwrap()
+}
+
+fn have_nix() -> bool {
+    std::process::Command::new("nix")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn git_dependencies_are_hashed_when_fetching() {
+    if !have_nix() {
+        eprintln!("skipped: nix not installed");
+        return;
+    }
+    let fetched = fetch_project_depending_on(&[("Cargo.toml", "")]);
+    fetched.analysis.unwrap();
+    let hash = &fetched.cargo_git_hashes["dep-0.1.0"];
+    assert!(hash.starts_with("sha256-"), "{hash}");
+
+    let submodules = fetch_project_depending_on(&[(".gitmodules", "")]);
+    let why = submodules.analysis.unwrap_err();
+    assert!(
+        why.contains("dep-0.1.0") && why.contains("submodules"),
+        "{why}"
+    );
 }

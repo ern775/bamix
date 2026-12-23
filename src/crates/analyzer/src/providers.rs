@@ -238,15 +238,12 @@ impl Provider for Cargo {
     }
 
     fn plan(&self, f: &RepoFiles) -> Result<Planned> {
-        let Some(lock) = f.read_override("Cargo.lock")? else {
+        if f.read_override("Cargo.lock")?.is_none() {
             bail!(
                 "detected a cargo project without a Cargo.lock; the crate versions and hashes \
                  come from it, so commit one to the repository"
             );
         };
-        if lock.lines().any(|l| l.starts_with("source = \"git+")) {
-            bail!("Cargo.lock has git dependencies, which are not supported yet");
-        }
         Ok(Planned {
             plan: BuildPlan {
                 native_build_inputs: ["cargo", "rustc", "rustPlatform.cargoSetupHook"]
