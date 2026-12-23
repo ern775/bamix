@@ -109,15 +109,27 @@ pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
 
     // Nix reads the lock file while evaluating, outside the sandbox, so a symlink could make
     // it read any file on the builder.
+    let output_hashes: String = spec
+        .cargo_git_hashes
+        .iter()
+        .map(|(k, v)| format!("      {} = {};\n", nix_string(k), nix_string(v)))
+        .collect();
     let cargo_deps = if spec.cargo_vendor {
-        r#"  cargoDeps = pkgs.rustPlatform.importCargoLock {
+        let hashes = if output_hashes.is_empty() {
+            String::new()
+        } else {
+            format!("    outputHashes = {{\n{output_hashes}    }};\n")
+        };
+        format!(
+            r#"  cargoDeps = pkgs.rustPlatform.importCargoLock {{
     lockFile =
-      assert builtins.readFileType "${src}/Cargo.lock" == "regular";
-      "${src}/Cargo.lock";
-  };
+      assert builtins.readFileType "${{src}}/Cargo.lock" == "regular";
+      "${{src}}/Cargo.lock";
+{hashes}  }};
 "#
+        )
     } else {
-        ""
+        String::new()
     };
 
     let default_nix = format!(
@@ -227,9 +239,18 @@ mod tests {
         assert!(nix.contains("importCargoLock"), "{nix}");
         assert!(nix.contains(r#"readFileType "${src}/Cargo.lock" == "regular""#));
 
+        assert!(!nix.contains("outputHashes"), "{nix}");
+        let hash = "sha256-S9W/Quh7StBSLx7ofSaGPcOCOSoqHdm/bGnfEHAE/bk=";
+        s.cargo_git_hashes.insert("a-1.0.0+x".into(), hash.into());
+        let nix = render(&s).unwrap().default_nix;
+        assert!(
+            nix.contains(&format!(r#""a-1.0.0+x" = "{hash}";"#)),
+            "{nix}"
+        );
+
         s.src = Source::Tarball {
             url: "https://example.com/a.tar.gz".into(),
-            hash: "sha256-S9W/Quh7StBSLx7ofSaGPcOCOSoqHdm/bGnfEHAE/bk=".into(),
+            hash: hash.into(),
         };
         assert!(render(&s).is_err());
     }

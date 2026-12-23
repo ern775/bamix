@@ -161,6 +161,18 @@ impl JobSpec {
             bail!("cargo_vendor needs a git source");
         }
 
+        if !self.cargo_vendor && !self.cargo_git_hashes.is_empty() {
+            bail!("cargo_git_hashes needs cargo_vendor");
+        }
+        for (krate, hash) in &self.cargo_git_hashes {
+            if !krate.chars().all(|c| is_ident_char(c) || c == '+') {
+                bail!("invalid crate in cargo_git_hashes: {krate:?}");
+            }
+            if !is_source_hash(hash) {
+                bail!("invalid hash for {krate}: {hash:?}");
+            }
+        }
+
         let n_pkgs = self.native_build_inputs.len() + self.build_inputs.len();
         if n_pkgs > MAX_PACKAGES {
             bail!("too many packages ({n_pkgs} > {MAX_PACKAGES})");

@@ -50,6 +50,10 @@ pub struct JobSpec {
     /// Fetch the crates listed in the source's `Cargo.lock` so cargo can build offline.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cargo_vendor: bool,
+    /// Hashes of the git dependencies in `Cargo.lock`, keyed by `<name>-<version>` of one
+    /// crate per commit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cargo_git_hashes: BTreeMap<String, String>,
     /// Extra environment variables exported before every phase script.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
