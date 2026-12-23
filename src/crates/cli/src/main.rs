@@ -16,7 +16,6 @@ use clap::{Args, Parser, Subcommand};
 use common::{JobSpec, NixpkgsPin};
 use pairing::{Machines, Record, default_machines_file};
 use tokio::sync::mpsc;
-use worker::cache::CacheConfig;
 use worker::runner::{BuildOutcome, RunOptions, run_job};
 
 #[derive(Parser)]
@@ -54,16 +53,7 @@ enum Cmd {
         #[command(flatten)]
         build: BuildArgs,
         /// Build on this paired worker (name or address) and fetch the result to ./result
-        #[arg(
-            long,
-            conflicts_with_all = [
-                "cache_uri",
-                "signing_key",
-                "work_dir",
-                "keep_workdir",
-                "no_sandbox_check"
-            ]
-        )]
+        #[arg(long, conflicts_with_all = ["work_dir", "keep_workdir", "no_sandbox_check"])]
         machine: Option<String>,
         /// Print the outcome as JSON on stdout (progress and logs stay on stderr)
         #[arg(long)]
@@ -163,11 +153,6 @@ struct BuildArgs {
     /// Skip the `sandbox = true` check (development only)
     #[arg(long)]
     no_sandbox_check: bool,
-    /// Push the result here after building, e.g. ssh-ng://bamix-cache
-    #[arg(long, requires = "signing_key")]
-    cache_uri: Option<String>,
-    #[arg(long, requires = "cache_uri")]
-    signing_key: Option<PathBuf>,
 }
 
 fn parse_env(items: &[String]) -> Result<BTreeMap<String, String>> {
@@ -312,20 +297,13 @@ fn load_spec(target: &str, args: &SpecArgs, nix_bin: &Path) -> Result<JobSpec> {
 }
 
 async fn build(spec: &JobSpec, b: &BuildArgs) -> Result<BuildOutcome> {
-    let mut opts =
-        RunOptions {
-            nix_bin: b.nix_bin.clone(),
-            timeout: Duration::from_secs(b.timeout_secs),
-            keep_workdir: b.keep_workdir,
-            require_sandbox: !b.no_sandbox_check,
-            cache: b.cache_uri.clone().zip(b.signing_key.clone()).map(
-                |(store_uri, signing_key)| CacheConfig {
-                    store_uri,
-                    signing_key,
-                },
-            ),
-            ..RunOptions::default()
-        };
+    let mut opts = RunOptions {
+        nix_bin: b.nix_bin.clone(),
+        timeout: Duration::from_secs(b.timeout_secs),
+        keep_workdir: b.keep_workdir,
+        require_sandbox: !b.no_sandbox_check,
+        ..RunOptions::default()
+    };
     if let Some(d) = &b.work_dir {
         opts.work_root = d.clone();
     }
@@ -371,9 +349,6 @@ fn report(outcome: &BuildOutcome) {
                 s.closure_nar_size
             );
             eprintln!("time:    {:.1}s", s.build_secs);
-            if let Some(c) = &s.pushed_to {
-                eprintln!("pushed:  {c}");
-            }
         }
         BuildOutcome::Failed(f) => {
             eprintln!(

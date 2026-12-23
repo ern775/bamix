@@ -1,7 +1,7 @@
 //! Runs one job through `nix build` on this machine and reports how it went.
 //!
 //! `run_job` returns `Err` when something other than the job went wrong: nix is missing,
-//! the sandbox is off, output cannot be parsed, or the push to the cache failed. It returns
+//! the sandbox is off or output cannot be parsed. It returns
 //! `Ok(BuildOutcome::Failed)` when `nix build` exited non-zero or timed out. Nix uses the
 //! same exit status for a failing builder and for fetch or evaluation errors, so those end
 //! up as `Failed` too.
@@ -19,7 +19,6 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::cache::{self, CacheConfig};
 use crate::nixjson;
 
 /// Receives build log lines as they are printed.
@@ -38,15 +37,11 @@ pub struct RunOptions {
     pub work_root: PathBuf,
     /// Limit for `nix build` itself.
     pub timeout: Duration,
-    /// Limit for copying the result to the cache.
-    pub push_timeout: Duration,
     pub keep_workdir: bool,
     /// Register each result as a GC root named after the job id. See `roots::GcRoots`.
     pub root_dir: Option<PathBuf>,
     pub require_sandbox: bool,
     pub log_tail_lines: usize,
-    /// Sign and push successful builds here before reporting them.
-    pub cache: Option<CacheConfig>,
 }
 
 impl Default for RunOptions {
@@ -55,12 +50,10 @@ impl Default for RunOptions {
             nix_bin: "nix".into(),
             work_root: default_work_root(),
             timeout: Duration::from_secs(3600),
-            push_timeout: Duration::from_secs(1800),
             keep_workdir: false,
             root_dir: None,
             require_sandbox: true,
             log_tail_lines: 200,
-            cache: None,
         }
     }
 }
@@ -236,20 +229,12 @@ pub(crate) fn nix_cmd(opts: &RunOptions, args: &[&str]) -> Command {
 
 /// Runs a short nix command and returns its stdout.
 pub(crate) async fn nix_output(opts: &RunOptions, args: &[&str]) -> Result<String> {
-    nix_output_timeout(opts, args, QUERY_TIMEOUT).await
-}
-
-pub(crate) async fn nix_output_timeout(
-    opts: &RunOptions,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<String> {
-    let cap = run_streaming(nix_cmd(opts, args), timeout, None, 20).await?;
+    let cap = run_streaming(nix_cmd(opts, args), QUERY_TIMEOUT, None, 20).await?;
     if cap.timed_out {
         bail!(
             "`nix {}` timed out after {}s",
             args.join(" "),
-            timeout.as_secs()
+            QUERY_TIMEOUT.as_secs()
         );
     }
     match cap.status {
@@ -329,15 +314,6 @@ pub async fn run_job_as(
     let closure = closure_of(opts, &out_path).await?;
     let closure_nar_size = closure.iter().filter_map(|e| e.nar_size).sum();
 
-    // A result nobody can fetch is not a success, so push before reporting.
-    let pushed_to = match &opts.cache {
-        Some(cfg) => {
-            cache::push(opts, cfg, &out_path, &closure).await?;
-            Some(cfg.store_uri.clone())
-        }
-        None => None,
-    };
-
     Ok(BuildOutcome::Succeeded(BuildSuccess {
         job_id,
         out_path,
@@ -345,7 +321,6 @@ pub async fn run_job_as(
         closure,
         closure_nar_size,
         build_secs,
-        pushed_to,
     }))
 }
 
@@ -394,7 +369,7 @@ pub(crate) async fn path_info(opts: &RunOptions, flags: &[&str], path: &str) -> 
     }
 }
 
-/// Runtime closure of `out_path`, with sizes and signatures.
+/// Runtime closure of `out_path`, with sizes.
 async fn closure_of(opts: &RunOptions, out_path: &str) -> Result<Vec<common::ClosureEntry>> {
     let json = path_info(opts, &["-r"], out_path).await?;
     let closure = nixjson::parse_path_info(&json)?;

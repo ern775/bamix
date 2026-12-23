@@ -1,6 +1,7 @@
-//! The results this worker offers to its clients, in the terms of a Nix binary cache.
+//! The results this worker signs and offers to its clients, in the terms of a Nix binary cache.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Mutex;
 
@@ -9,7 +10,22 @@ use common::ClosureEntry;
 use tokio::process::{Child, Command};
 
 use crate::nixjson;
-use crate::runner::{RunOptions, nix_cmd, path_info};
+use crate::runner::{RunOptions, nix_cmd, nix_output, path_info};
+
+/// Paths signed per `nix store sign` call, to stay well below argument length limits.
+const SIGN_BATCH: usize = 100;
+
+pub async fn sign(opts: &RunOptions, key: &Path, closure: &[ClosureEntry]) -> Result<()> {
+    let key = key.to_string_lossy();
+    for batch in closure.chunks(SIGN_BATCH) {
+        let mut args = vec!["store", "sign", "--key-file", &key];
+        args.extend(batch.iter().map(|e| e.path.as_str()));
+        nix_output(opts, &args)
+            .await
+            .context("signing paths failed")?;
+    }
+    Ok(())
+}
 
 /// Store paths that may be fetched, keyed by their hash part.
 #[derive(Default)]

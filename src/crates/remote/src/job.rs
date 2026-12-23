@@ -9,8 +9,8 @@ use serde::de::IgnoredAny;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval_at, timeout};
-use worker::cache::sign;
 use worker::runner::{RunOptions, run_job};
+use worker::share::sign;
 
 use crate::proto::{self, HEARTBEAT, Response, SILENCE};
 use crate::server::Worker;
@@ -86,7 +86,7 @@ async fn build(
         if let BuildOutcome::Succeeded(ok) = &outcome {
             // All of it, so that the client needs to trust only this worker's key.
             let key = worker.state.signing_key_file();
-            sign(opts, &key, ok.closure.iter()).await?;
+            sign(opts, &key, &ok.closure).await?;
             worker.shared.add(&ok.closure);
         }
         anyhow::Ok(outcome)
