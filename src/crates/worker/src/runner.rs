@@ -31,6 +31,13 @@ const MAX_LINE_BYTES: u64 = 64 * 1024;
 /// Timeout for the short nix queries (config, path-info, log, sign).
 const QUERY_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// A binary cache `nix build` may fetch from, and the key its paths are signed with.
+#[derive(Debug, Clone)]
+pub struct Substituter {
+    pub url: String,
+    pub public_key: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub nix_bin: PathBuf,
@@ -42,6 +49,8 @@ pub struct RunOptions {
     pub root_dir: Option<PathBuf>,
     pub require_sandbox: bool,
     pub log_tail_lines: usize,
+    /// Nix ignores these unless the user running it is in `trusted-users`.
+    pub substituters: Vec<Substituter>,
 }
 
 impl Default for RunOptions {
@@ -54,6 +63,7 @@ impl Default for RunOptions {
             root_dir: None,
             require_sandbox: true,
             log_tail_lines: 200,
+            substituters: Vec::new(),
         }
     }
 }
@@ -301,6 +311,7 @@ pub async fn run_job_as(
         Some(dir) => build.arg("--out-link").arg(dir.join(&job_id)),
         None => build.arg("--no-link"),
     };
+    add_substituters(&mut build, &opts.substituters);
     let cap = run_streaming(build, opts.timeout, log.as_ref(), opts.log_tail_lines).await?;
     let build_secs = started.elapsed().as_secs_f64();
 
@@ -322,6 +333,24 @@ pub async fn run_job_as(
         closure_nar_size,
         build_secs,
     }))
+}
+
+fn add_substituters(build: &mut Command, substituters: &[Substituter]) {
+    if substituters.is_empty() {
+        return;
+    }
+    let join = |part: fn(&Substituter) -> &str| {
+        substituters.iter().map(part).collect::<Vec<_>>().join(" ")
+    };
+    build
+        .args(["--option", "extra-substituters", &join(|s| &s.url)])
+        .args([
+            "--option",
+            "extra-trusted-public-keys",
+            &join(|s| &s.public_key),
+        ])
+        // Build it here if a substituter fails halfway.
+        .args(["--option", "fallback", "true"]);
 }
 
 /// Builds the failure report. The build log comes from `nix log` when it has content;

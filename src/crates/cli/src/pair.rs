@@ -27,6 +27,9 @@ pub struct DaemonArgs {
     /// Longest a single build may take
     #[arg(long, default_value_t = 3600)]
     timeout_secs: u64,
+    /// Fetch what this paired worker has already built instead of building it (repeatable)
+    #[arg(long = "peer", value_name = "MACHINE")]
+    peers: Vec<String>,
 }
 
 #[derive(Args)]
@@ -113,6 +116,12 @@ pub async fn daemon(args: DaemonArgs, state_dir: Option<PathBuf>, nix_bin: &Path
         None => hostname()?,
     };
     check_name(&name)?;
+    let machines = Machines::new(default_machines_file()?);
+    let peers = args
+        .peers
+        .iter()
+        .map(|p| machines.find(p))
+        .collect::<Result<Vec<_>>>()?;
     let dir = state_dir_or_default(state_dir)?;
     let state = WorkerState::open(&dir, nix_bin)?;
     let roots = GcRoots::open(&dir.join("roots"))?;
@@ -123,8 +132,14 @@ pub async fn daemon(args: DaemonArgs, state_dir: Option<PathBuf>, nix_bin: &Path
     let mut terminate = signal(SignalKind::terminate())?;
     println!("worker {name} listening on {}", listener.local_addr()?);
     print_code(&state)?;
+    for peer in &peers {
+        println!(
+            "fetching from peer {} (this user must be in Nix `trusted-users`)",
+            peer.name
+        );
+    }
     tokio::select! {
-        served = remote::serve(listener, state, name, run) => served,
+        served = remote::serve(listener, state, name, run, peers) => served,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = terminate.recv() => Ok(()),
     }

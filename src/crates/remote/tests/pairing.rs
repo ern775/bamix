@@ -41,6 +41,7 @@ async fn pair_once_then_ping_until_revoked() {
         state,
         "box".into(),
         Default::default(),
+        Vec::new(),
     ));
 
     let pin = code.split_once('-').unwrap().0;

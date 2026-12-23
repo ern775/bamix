@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use pairing::WorkerState;
+use pairing::{Record, WorkerState};
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio::net::{TcpListener, TcpStream};
@@ -27,18 +27,22 @@ pub(crate) struct Worker {
     pub(crate) state: WorkerState,
     name: String,
     pub(crate) run: RunOptions,
+    /// Other workers this one may fetch from instead of building.
+    pub(crate) peers: Vec<Record>,
     /// Held by the one job that is building.
     pub(crate) turn: Mutex<()>,
     pub(crate) shared: Shared,
 }
 
 /// Answers clients until the future is dropped, which also cancels their builds. `name` is
-/// what they will know this worker by and `run` is how it builds for them.
+/// what they will know this worker by, `run` is how it builds for them and `peers` are paired
+/// workers it may fetch results from.
 pub async fn serve(
     listener: TcpListener,
     state: WorkerState,
     name: String,
     run: RunOptions,
+    peers: Vec<Record>,
 ) -> Result<()> {
     let (cert, key) = state.tls();
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
@@ -53,6 +57,7 @@ pub async fn serve(
         state,
         name,
         run,
+        peers,
         turn: Mutex::new(()),
         shared: Shared::default(),
     });

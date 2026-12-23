@@ -12,6 +12,7 @@ use tokio::time::{Instant, interval_at, timeout};
 use worker::runner::{RunOptions, run_job};
 use worker::share::sign;
 
+use crate::forward;
 use crate::proto::{self, HEARTBEAT, Response, SILENCE};
 use crate::server::Worker;
 
@@ -82,11 +83,18 @@ async fn build(
     eprintln!("building {}", spec.name);
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let job = async {
-        let outcome = run_job(spec, opts, Some(tx)).await?;
+        let caches = forward::reachable(&worker.peers, |why| {
+            eprintln!("{why}");
+            let _ = tx.send(why);
+        })
+        .await?;
+        let mut opts = opts.clone();
+        opts.substituters = caches.iter().map(|(_, s)| s.clone()).collect();
+        let outcome = run_job(spec, &opts, Some(tx)).await?;
         if let BuildOutcome::Succeeded(ok) = &outcome {
             // All of it, so that the client needs to trust only this worker's key.
             let key = worker.state.signing_key_file();
-            sign(opts, &key, &ok.closure).await?;
+            sign(&opts, &key, &ok.closure).await?;
             worker.shared.add(&ok.closure);
         }
         anyhow::Ok(outcome)

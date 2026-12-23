@@ -9,8 +9,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
+use worker::runner::Substituter;
 
-use crate::client::{connect, receive};
+use crate::client::{connect, ping, receive};
 use crate::proto::{Op, Response, SILENCE};
 
 const MAX_HTTP_HEAD: u64 = 16 * 1024;
@@ -34,6 +35,27 @@ impl Forwarder {
             _server: server,
         })
     }
+}
+
+/// Caches of the peers that answer now; an unreachable one would only slow a build down.
+pub(crate) async fn reachable(
+    peers: &[Record],
+    mut skipped: impl FnMut(String),
+) -> Result<Vec<(Forwarder, Substituter)>> {
+    let mut caches = Vec::new();
+    for peer in peers {
+        if let Err(e) = ping(peer).await {
+            skipped(format!("not using peer {}: {e:#}", peer.name));
+            continue;
+        }
+        let cache = Forwarder::start(peer).await?;
+        let substituter = Substituter {
+            url: cache.url.clone(),
+            public_key: peer.public_key.clone(),
+        };
+        caches.push((cache, substituter));
+    }
+    Ok(caches)
 }
 
 async fn forward(listener: TcpListener, record: &Record) -> Result<()> {

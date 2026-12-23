@@ -27,6 +27,9 @@ case "$*" in
   *path-info*) echo '{"/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-out":{"narHash":"sha256-x","narSize":9,"references":[]}}' ;;
   *" build /nix/store/"*) ;;
   *" build "*)
+    echo "$*" > "$DIR/build.args"
+    url=$(echo "$*" | sed -n 's/.*extra-substituters \([^ ]*\).*/\1/p')
+    [ -n "$url" ] && curl -sf "$url/@HASH@.narinfo" > "$DIR/from-peer"
     while [ "$1" != -f ]; do shift; done
     echo "compiling" >&2
     if grep -q hangs "$2"; then
@@ -51,6 +54,10 @@ esac
 }
 
 async fn start(dir: &Path) -> Record {
+    start_with_peers(dir, Vec::new()).await
+}
+
+async fn start_with_peers(dir: &Path, peers: Vec<Record>) -> Record {
     let nix = fake_nix(dir);
     let state_dir = dir.join("state");
     let state = WorkerState::open(&state_dir, &nix).unwrap();
@@ -63,7 +70,7 @@ async fn start(dir: &Path) -> Record {
         require_sandbox: false,
         ..RunOptions::default()
     };
-    tokio::spawn(remote::serve(listener, state, "box".into(), run));
+    tokio::spawn(remote::serve(listener, state, "box".into(), run, peers));
     record
 }
 
@@ -180,4 +187,48 @@ async fn fetches_only_what_was_built_for_a_client() {
         "{narinfo}"
     );
     assert_eq!(std::fs::read(tmp.path().join("nar")).unwrap(), b"nar bytes");
+}
+
+#[tokio::test]
+async fn a_worker_reads_what_its_peer_built() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let peer = start(first.path()).await;
+    remote::build(&peer, &job("hello"), LIMIT, |_| {})
+        .await
+        .unwrap();
+    let record = start_with_peers(second.path(), vec![peer.clone()]).await;
+
+    remote::build(&record, &job("hello"), LIMIT, |_| {})
+        .await
+        .unwrap();
+    let args = std::fs::read_to_string(second.path().join("build.args")).unwrap();
+    assert!(
+        args.contains(&format!("extra-trusted-public-keys {}", peer.public_key)),
+        "{args}"
+    );
+    let narinfo = std::fs::read_to_string(second.path().join("from-peer")).unwrap();
+    assert!(narinfo.starts_with("StorePath: /nix/store/"), "{narinfo}");
+}
+
+#[tokio::test]
+async fn a_peer_that_refuses_is_left_out() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let revoked = Record {
+        token: "0".repeat(64),
+        ..start(first.path()).await
+    };
+    let record = start_with_peers(second.path(), vec![revoked]).await;
+
+    let mut lines = Vec::new();
+    let outcome = remote::build(&record, &job("hello"), LIMIT, |p| {
+        if let Progress::Log(line) = p {
+            lines.push(line);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome, BuildOutcome::Succeeded(_)));
+    assert!(lines[0].starts_with("not using peer box"), "{lines:?}");
+    let args = std::fs::read_to_string(second.path().join("build.args")).unwrap();
+    assert!(!args.contains("extra-substituters"), "{args}");
 }
