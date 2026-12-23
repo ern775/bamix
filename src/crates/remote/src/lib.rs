@@ -3,6 +3,7 @@
 
 mod client;
 mod fetch;
+mod forward;
 mod job;
 mod proto;
 mod server;
