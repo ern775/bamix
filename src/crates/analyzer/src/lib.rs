@@ -221,6 +221,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         build_inputs: plan.build_inputs,
         cargo_vendor: plan.cargo_vendor,
         cargo_git_hashes: fetched.cargo_git_hashes.clone(),
+        go_vendor_hash: None,
         env: plan.env,
         configure: plan.configure,
         build: plan.build,

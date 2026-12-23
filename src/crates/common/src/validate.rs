@@ -173,6 +173,12 @@ impl JobSpec {
             }
         }
 
+        if let Some(hash) = &self.go_vendor_hash
+            && !is_sha256(hash)
+        {
+            bail!("invalid go_vendor_hash: {hash:?}");
+        }
+
         let n_pkgs = self.native_build_inputs.len() + self.build_inputs.len();
         if n_pkgs > MAX_PACKAGES {
             bail!("too many packages ({n_pkgs} > {MAX_PACKAGES})");

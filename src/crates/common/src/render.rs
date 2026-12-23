@@ -132,6 +132,18 @@ pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
         String::new()
     };
 
+    let go_modules = spec
+        .go_vendor_hash
+        .as_ref()
+        .map_or_else(String::new, |hash| {
+            format!(
+                "  goModules = (pkgs.buildGoModule {{\n    name = {};\n    inherit src;\n    \
+             vendorHash = {};\n  }}).goModules;\n",
+                nix_string(&spec.name),
+                nix_string(hash)
+            )
+        });
+
     let default_nix = format!(
         r#"let
   pkgs = import (builtins.fetchTarball {{
@@ -143,7 +155,7 @@ in
 pkgs.stdenv.mkDerivation {{
   name = {name};
   inherit src;
-{cargo_deps}  nativeBuildInputs = [ {native} ];
+{cargo_deps}{go_modules}  nativeBuildInputs = [ {native} ];
   buildInputs = [ {build} ];
   PREFIX = placeholder "out";
 {phases}}}
@@ -252,6 +264,21 @@ mod tests {
             url: "https://example.com/a.tar.gz".into(),
             hash: hash.into(),
         };
+        assert!(render(&s).is_err());
+    }
+
+    #[test]
+    fn go_vendor_hash_adds_the_modules_derivation() {
+        let mut s = hello();
+        assert!(!render(&s).unwrap().default_nix.contains("goModules"));
+        assert!(!s.to_yaml().unwrap().contains("go_vendor_hash"));
+        let hash = "sha256-S9W/Quh7StBSLx7ofSaGPcOCOSoqHdm/bGnfEHAE/bk=";
+        s.go_vendor_hash = Some(hash.into());
+        let nix = render(&s).unwrap().default_nix;
+        assert!(nix.contains("pkgs.buildGoModule"), "{nix}");
+        assert!(nix.contains(&format!("vendorHash = \"{hash}\";")), "{nix}");
+
+        s.go_vendor_hash = Some("\"; evil".into());
         assert!(render(&s).is_err());
     }
 

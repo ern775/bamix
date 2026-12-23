@@ -54,6 +54,9 @@ pub struct JobSpec {
     /// crate per commit.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cargo_git_hashes: BTreeMap<String, String>,
+    /// Hash of the vendored Go modules, which the build finds in `$goModules`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_vendor_hash: Option<String>,
     /// Extra environment variables exported before every phase script.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
