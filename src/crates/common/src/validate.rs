@@ -157,6 +157,10 @@ impl JobSpec {
             }
         }
 
+        if self.cargo_vendor && !matches!(self.src, Source::Git { .. }) {
+            bail!("cargo_vendor needs a git source");
+        }
+
         let n_pkgs = self.native_build_inputs.len() + self.build_inputs.len();
         if n_pkgs > MAX_PACKAGES {
             bail!("too many packages ({n_pkgs} > {MAX_PACKAGES})");

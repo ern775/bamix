@@ -107,17 +107,31 @@ pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
     }
     phases.push_str("  installPhase = builtins.readFile ./install.sh;\n");
 
+    // Nix reads the lock file while evaluating, outside the sandbox, so a symlink could make
+    // it read any file on the builder.
+    let cargo_deps = if spec.cargo_vendor {
+        r#"  cargoDeps = pkgs.rustPlatform.importCargoLock {
+    lockFile =
+      assert builtins.readFileType "${src}/Cargo.lock" == "regular";
+      "${src}/Cargo.lock";
+  };
+"#
+    } else {
+        ""
+    };
+
     let default_nix = format!(
         r#"let
   pkgs = import (builtins.fetchTarball {{
     url = {nixpkgs_url};
     sha256 = {nixpkgs_sha};
   }}) {{}};
+  src = {src_expr};
 in
 pkgs.stdenv.mkDerivation {{
   name = {name};
-  src = {src_expr};
-  nativeBuildInputs = [ {native} ];
+  inherit src;
+{cargo_deps}  nativeBuildInputs = [ {native} ];
   buildInputs = [ {build} ];
   PREFIX = placeholder "out";
 {phases}}}
@@ -201,6 +215,23 @@ mod tests {
         s.env.insert("__noChroot".into(), "1".into());
         let out = render(&s).unwrap();
         assert!(!out.default_nix.contains("__noChroot"));
+    }
+
+    #[test]
+    fn cargo_vendor_reads_the_lock_file_from_the_source() {
+        let mut s = hello();
+        assert!(!render(&s).unwrap().default_nix.contains("cargoDeps"));
+        assert!(!s.to_yaml().unwrap().contains("cargo_vendor"));
+        s.cargo_vendor = true;
+        let nix = render(&s).unwrap().default_nix;
+        assert!(nix.contains("importCargoLock"), "{nix}");
+        assert!(nix.contains(r#"readFileType "${src}/Cargo.lock" == "regular""#));
+
+        s.src = Source::Tarball {
+            url: "https://example.com/a.tar.gz".into(),
+            hash: "sha256-S9W/Quh7StBSLx7ofSaGPcOCOSoqHdm/bGnfEHAE/bk=".into(),
+        };
+        assert!(render(&s).is_err());
     }
 
     #[test]

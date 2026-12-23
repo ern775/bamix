@@ -205,6 +205,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         },
         native_build_inputs: plan.native_build_inputs,
         build_inputs: plan.build_inputs,
+        cargo_vendor: plan.cargo_vendor,
         env: plan.env,
         configure: plan.configure,
         build: plan.build,

@@ -47,6 +47,9 @@ pub struct JobSpec {
     /// Libraries linked into the result (openssl, zlib): `buildInputs`.
     #[serde(default)]
     pub build_inputs: Vec<String>,
+    /// Fetch the crates listed in the source's `Cargo.lock` so cargo can build offline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo_vendor: bool,
     /// Extra environment variables exported before every phase script.
     #[serde(default)]
     pub env: BTreeMap<String, String>,

@@ -229,6 +229,9 @@ fn print_summary(spec: &JobSpec, fetched: Option<&analyzer::Fetched>) {
     eprintln!("nixpkgs:   {}", spec.nixpkgs.rev);
     eprintln!("tools:     {}", spec.native_build_inputs.join(" "));
     eprintln!("libs:      {}", spec.build_inputs.join(" "));
+    if spec.cargo_vendor {
+        eprintln!("crates:    from Cargo.lock");
+    }
     for (label, text) in [
         ("configure", &spec.configure),
         ("build", &spec.build),
