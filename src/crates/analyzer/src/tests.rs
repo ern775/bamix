@@ -137,11 +137,7 @@ fn priority_and_ambiguity_note() {
 
 #[test]
 fn unsupported_ecosystems_fail_with_a_way_forward() {
-    for (marker, word) in [
-        ("go.mod", "go"),
-        ("package.json", "node"),
-        ("pyproject.toml", "python"),
-    ] {
+    for (marker, word) in [("package.json", "node"), ("pyproject.toml", "python")] {
         let err = analyze(&[(marker, ""), ("Makefile", "all:\n")])
             .unwrap_err()
             .to_string();
@@ -345,6 +341,28 @@ fn cargo_plan_vendors_from_the_lock_file() {
             .contains(&"rustPlatform.cargoSetupHook".to_string())
     );
     assert!(a.hints.iter().any(|h| h.attr == "openssl"));
+}
+
+#[test]
+fn go_plan_vendors_only_what_has_to_be_fetched() {
+    let required = "module a\n\nrequire (\n\texample.com/b v1.0.0\n)\n";
+    let a = analyze(&[("go.mod", required), ("Makefile", "all:\n")]).unwrap();
+    assert_eq!(a.provider, "go");
+    assert!(a.plan.go_vendor);
+    assert!(a.plan.build.contains("cp -r \"$goModules\" vendor"));
+    let spec = build_spec(&fetched(Ok(a)), &SpecOptions::default()).unwrap();
+    assert!(spec.go_vendor_hash.is_some());
+
+    for files in [
+        vec![("go.mod", "module a\n")],
+        vec![("go.mod", required), ("vendor/modules.txt", "")],
+    ] {
+        let a = analyze(&files).unwrap();
+        assert!(!a.plan.go_vendor, "{files:?}");
+        assert!(!a.plan.build.contains("goModules"), "{files:?}");
+    }
+
+    assert!(analyze(&[("go.mod", required), ("go.work", "")]).is_err());
 }
 
 #[test]

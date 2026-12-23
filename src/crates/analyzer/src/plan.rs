@@ -11,6 +11,7 @@ pub struct BuildPlan {
     pub build_inputs: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cargo_vendor: bool,
+    pub go_vendor: bool,
     pub configure: String,
     pub build: String,
     pub check: String,

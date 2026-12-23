@@ -5,6 +5,7 @@
 
 mod cargo;
 mod files;
+mod go;
 mod hints;
 mod plan;
 mod providers;
@@ -221,7 +222,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         build_inputs: plan.build_inputs,
         cargo_vendor: plan.cargo_vendor,
         cargo_git_hashes: fetched.cargo_git_hashes.clone(),
-        go_vendor_hash: None,
+        go_vendor_hash: plan.go_vendor.then(|| go::UNKNOWN_HASH.into()),
         env: plan.env,
         configure: plan.configure,
         build: plan.build,
@@ -241,7 +242,10 @@ pub fn analyze_url(
 ) -> Result<(JobSpec, Fetched)> {
     check_https_url(url)?;
     let fetched = fetch_and_analyze(fetch, url, reference)?;
-    let spec = build_spec(&fetched, opts)?;
+    let mut spec = build_spec(&fetched, opts)?;
+    if spec.go_vendor_hash.is_some() {
+        spec.go_vendor_hash = Some(go::vendor_hash(fetch, &spec)?);
+    }
     Ok((spec, fetched))
 }
 

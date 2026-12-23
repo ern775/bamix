@@ -232,6 +232,9 @@ fn print_summary(spec: &JobSpec, fetched: Option<&analyzer::Fetched>) {
     if spec.cargo_vendor {
         eprintln!("crates:    from Cargo.lock");
     }
+    if let Some(hash) = &spec.go_vendor_hash {
+        eprintln!("modules:   {hash}");
+    }
     for (label, text) in [
         ("configure", &spec.configure),
         ("build", &spec.build),

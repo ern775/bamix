@@ -31,11 +31,7 @@ pub fn all() -> Vec<Box<dyn Provider>> {
         Box::new(CMake),
         Box::new(Autotools),
         Box::new(Cargo),
-        Box::new(Unsupported {
-            name: "go",
-            markers: &["go.mod"],
-            why: "Go modules need a fixed-output vendor hash (not implemented yet)",
-        }),
+        Box::new(Go),
         Box::new(Unsupported {
             name: "node",
             markers: &["package.json"],
@@ -262,6 +258,60 @@ impl Provider for Cargo {
             },
             notes: vec![],
             hint_files: vec!["Cargo.lock"],
+        })
+    }
+}
+
+struct Go;
+
+/// Whether `go.mod` names modules that have to be fetched.
+fn has_requirements(go_mod: &str) -> bool {
+    go_mod.lines().any(|l| {
+        l.trim_start()
+            .strip_prefix("require")
+            .is_some_and(|rest| rest.starts_with([' ', '\t', '(']))
+    })
+}
+
+impl Provider for Go {
+    fn name(&self) -> &'static str {
+        "go"
+    }
+
+    fn detect(&self, f: &RepoFiles) -> bool {
+        f.has("go.mod")
+    }
+
+    fn plan(&self, f: &RepoFiles) -> Result<Planned> {
+        if f.has("go.work") {
+            bail!("detected a Go workspace (go.work), which is not supported yet");
+        }
+        let go_mod = f.read_override("go.mod")?.unwrap_or_default();
+        // a committed vendor directory is used by go as it is
+        let go_vendor = has_requirements(&go_mod) && !f.has("vendor/modules.txt");
+        let (copy, flag) = if go_vendor {
+            (
+                "rm -rf vendor\ncp -r \"$goModules\" vendor\n",
+                " -mod=vendor",
+            )
+        } else {
+            ("", "")
+        };
+        Ok(Planned {
+            plan: BuildPlan {
+                native_build_inputs: vec!["go".into()],
+                go_vendor,
+                build: format!(
+                    "export GOCACHE=\"$TMPDIR/go-cache\" GOPATH=\"$TMPDIR/go\" \
+                     GOPROXY=off GOTOOLCHAIN=local\n\
+                     {copy}go build{flag} -trimpath -p \"${{NIX_BUILD_CORES:-1}}\" \
+                     -o bamix-build/ ./...\n"
+                ),
+                install: "mkdir -p \"$PREFIX/bin\"\ncp bamix-build/* \"$PREFIX/bin/\"\n".into(),
+                ..BuildPlan::default()
+            },
+            notes: vec![],
+            hint_files: vec![],
         })
     }
 }

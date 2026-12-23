@@ -79,7 +79,7 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<Vec<u8>> {
 /// Runs `cmd` in its own process group and returns its stdout. On timeout the whole group is
 /// killed, because git starts helper processes (`git-remote-https`) that would otherwise
 /// keep running.
-fn run(cmd: &mut Command, what: &str, timeout: Duration) -> Result<String> {
+pub(crate) fn run(cmd: &mut Command, what: &str, timeout: Duration) -> Result<String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
