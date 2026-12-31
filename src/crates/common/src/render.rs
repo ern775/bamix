@@ -4,9 +4,11 @@
 //! `shell_quote`. User scripts are read from files with `builtins.readFile` and never
 //! spliced into the Nix source.
 
-use anyhow::Result;
+use std::path::Path;
 
-use crate::spec::{JobSpec, Source};
+use anyhow::{Context, Result};
+
+use crate::spec::{JobSpec, NixpkgsPin, ProjectNix, Source};
 
 pub(crate) fn nix_string(s: &str) -> String {
     let mut out = String::from("\"");
@@ -32,7 +34,21 @@ pub(crate) fn shell_quote(s: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
+enum Kind {
+    /// The derivation bamix writes, with its phase scripts.
+    Generated,
+    DefaultNix {
+        nixpkgs_url: String,
+    },
+    Flake {
+        reference: String,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub struct RenderedJob {
+    kind: Kind,
+    /// Empty for a flake.
     pub default_nix: String,
     pub build_sh: String,
     pub install_sh: String,
@@ -43,6 +59,15 @@ pub struct RenderedJob {
 impl RenderedJob {
     pub fn write_to(&self, dir: &std::path::Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
+        match &self.kind {
+            Kind::Generated => {}
+            Kind::DefaultNix { .. } => {
+                return Ok(std::fs::write(dir.join("default.nix"), &self.default_nix)?);
+            }
+            Kind::Flake { reference } => {
+                return Ok(std::fs::write(dir.join("flake-ref"), reference)?);
+            }
+        }
         std::fs::write(dir.join("default.nix"), &self.default_nix)?;
         std::fs::write(dir.join("build.sh"), &self.build_sh)?;
         std::fs::write(dir.join("install.sh"), &self.install_sh)?;
@@ -54,6 +79,86 @@ impl RenderedJob {
         }
         Ok(())
     }
+
+    /// Arguments that make `nix build` build the job written to `dir`.
+    ///
+    /// A project's own Nix code is untrusted and evaluated outside the sandbox, so it must
+    /// not be able to read files of this machine.
+    pub fn build_args(&self, dir: &Path) -> Vec<String> {
+        let file = dir.join("default.nix").to_string_lossy().into_owned();
+        let args: &[&str] = match &self.kind {
+            Kind::Generated => &["-f", &file],
+            Kind::DefaultNix { nixpkgs_url } => &[
+                "--option",
+                "restrict-eval",
+                "true",
+                "--option",
+                "nix-path",
+                &format!("nixpkgs={nixpkgs_url}"),
+                "--option",
+                "allowed-uris",
+                "https:",
+                "-I",
+                &format!("bamix-job={}", dir.display()),
+                "-f",
+                &file,
+            ],
+            // an unlocked input could be a `path:` to any file, so the lock must be complete
+            Kind::Flake { reference } => &[
+                "--extra-experimental-features",
+                "flakes",
+                "--option",
+                "accept-flake-config",
+                "false",
+                "--no-update-lock-file",
+                reference,
+            ],
+        };
+        args.iter().map(|a| a.to_string()).collect()
+    }
+}
+
+fn nixpkgs_url(pin: &NixpkgsPin) -> String {
+    format!(
+        "https://github.com/NixOS/nixpkgs/archive/{}.tar.gz",
+        pin.rev
+    )
+}
+
+fn render_project(spec: &JobSpec, project: ProjectNix) -> Result<RenderedJob> {
+    let Source::Git { url, rev, hash } = &spec.src else {
+        anyhow::bail!("project_nix needs a git source");
+    };
+    let (kind, default_nix) = match project {
+        ProjectNix::Flake => {
+            let hash = hash
+                .replace('+', "%2B")
+                .replace('/', "%2F")
+                .replace('=', "%3D");
+            let reference = format!("git+{url}?rev={rev}&allRefs=1&narHash={hash}");
+            (Kind::Flake { reference }, String::new())
+        }
+        ProjectNix::Default => {
+            let pin = spec.nixpkgs.as_ref().context("`nixpkgs` is missing")?;
+            let default_nix = format!(
+                "let\n  src = builtins.fetchGit {{\n    url = {};\n    rev = {};\n    \
+                 allRefs = true;\n  }};\nin\nassert src.narHash == {};\nimport src.outPath\n",
+                nix_string(url),
+                nix_string(rev),
+                nix_string(hash)
+            );
+            let nixpkgs_url = nixpkgs_url(pin);
+            (Kind::DefaultNix { nixpkgs_url }, default_nix)
+        }
+    };
+    Ok(RenderedJob {
+        kind,
+        default_nix,
+        build_sh: String::new(),
+        install_sh: String::new(),
+        configure_sh: None,
+        check_sh: None,
+    })
 }
 
 fn pkg_list(pkgs: &[String]) -> String {
@@ -65,11 +170,10 @@ fn pkg_list(pkgs: &[String]) -> String {
 
 pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
     spec.validate()?;
-
-    let nixpkgs_url = format!(
-        "https://github.com/NixOS/nixpkgs/archive/{}.tar.gz",
-        spec.nixpkgs.rev
-    );
+    if let Some(project) = spec.project_nix {
+        return render_project(spec, project);
+    }
+    let pin = spec.nixpkgs.as_ref().context("`nixpkgs` is missing")?;
 
     let src_expr = match &spec.src {
         Source::Git { url, rev, hash } => format!(
@@ -160,14 +264,15 @@ pkgs.stdenv.mkDerivation {{
   PREFIX = placeholder "out";
 {phases}}}
 "#,
-        nixpkgs_url = nix_string(&nixpkgs_url),
-        nixpkgs_sha = nix_string(&spec.nixpkgs.sha256),
+        nixpkgs_url = nix_string(&nixpkgs_url(pin)),
+        nixpkgs_sha = nix_string(&pin.sha256),
         name = nix_string(&spec.name),
         native = pkg_list(&spec.native_build_inputs),
         build = pkg_list(&spec.build_inputs),
     );
 
     Ok(RenderedJob {
+        kind: Kind::Generated,
         default_nix,
         build_sh: with_env(&spec.build),
         install_sh: with_env(&spec.install),
@@ -279,6 +384,58 @@ mod tests {
         assert!(nix.contains(&format!("vendorHash = \"{hash}\";")), "{nix}");
 
         s.go_vendor_hash = Some("\"; evil".into());
+        assert!(render(&s).is_err());
+    }
+
+    fn project(kind: ProjectNix) -> JobSpec {
+        let mut s = hello();
+        s.project_nix = Some(kind);
+        s.native_build_inputs.clear();
+        s.build.clear();
+        s.install.clear();
+        if kind == ProjectNix::Flake {
+            s.nixpkgs = None;
+        }
+        s
+    }
+
+    #[test]
+    fn default_nix_is_evaluated_restricted() {
+        let out = render(&project(ProjectNix::Default)).unwrap();
+        assert!(out.default_nix.contains("builtins.fetchGit"));
+        assert!(out.default_nix.contains("assert src.narHash == \"sha256-"));
+        assert!(!out.default_nix.contains("mkDerivation"));
+        let args = out.build_args(Path::new("/job"));
+        assert!(args.join(" ").contains("--option restrict-eval true"));
+        assert!(args.iter().any(|a| a == "bamix-job=/job"));
+    }
+
+    #[test]
+    fn flake_is_built_from_its_locked_reference() {
+        let spec = project(ProjectNix::Flake);
+        assert!(!spec.to_yaml().unwrap().contains("nixpkgs"));
+        let args = render(&spec).unwrap().build_args(Path::new("/job"));
+        assert!(args.iter().any(|a| a == "--no-update-lock-file"));
+        // nix 2.18 lets this one override the refusal above
+        assert!(!args.iter().any(|a| a == "--no-write-lock-file"));
+        let reference = args.last().unwrap();
+        assert!(reference.starts_with("git+https://"), "{reference}");
+        assert!(reference.contains("&narHash=sha256-"), "{reference}");
+        assert!(!args.iter().any(|a| a == "--impure" || a == "-f"));
+    }
+
+    #[test]
+    fn project_nix_takes_no_steps_or_dependencies() {
+        for kind in [ProjectNix::Flake, ProjectNix::Default] {
+            let mut s = project(kind);
+            s.build = "make".into();
+            assert!(render(&s).is_err());
+            let mut s = project(kind);
+            s.build_inputs = vec!["zlib".into()];
+            assert!(render(&s).is_err());
+        }
+        let mut s = project(ProjectNix::Flake);
+        s.nixpkgs = hello().nixpkgs;
         assert!(render(&s).is_err());
     }
 

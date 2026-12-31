@@ -33,14 +33,29 @@ pub enum Source {
     },
 }
 
+/// The project's own Nix file, built instead of a derivation made by bamix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectNix {
+    /// `flake.nix`, with the inputs locked by the project's `flake.lock`.
+    Flake,
+    /// `default.nix`, with `<nixpkgs>` being the pinned nixpkgs.
+    Default,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobSpec {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     pub name: String,
-    pub nixpkgs: NixpkgsPin,
+    /// Not used by a flake, which pins its own inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nixpkgs: Option<NixpkgsPin>,
     pub src: Source,
+    /// If set, none of the fields below apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_nix: Option<ProjectNix>,
     /// Tools that run on the build machine (compilers, cmake, pkg-config): `nativeBuildInputs`.
     #[serde(default)]
     pub native_build_inputs: Vec<String>,
@@ -62,10 +77,12 @@ pub struct JobSpec {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub configure: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub build: String,
     /// If non-empty, runs as the check phase.
     #[serde(default)]
     pub check: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub install: String,
 }
 

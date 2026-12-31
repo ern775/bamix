@@ -3,7 +3,7 @@
 
 use anyhow::{Result, bail};
 
-use crate::spec::{JobSpec, SCHEMA_VERSION, Source};
+use crate::spec::{JobSpec, ProjectNix, SCHEMA_VERSION, Source};
 
 pub const MAX_PACKAGES: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
@@ -132,11 +132,18 @@ impl JobSpec {
             bail!("job name must not start with '-' or '.': {:?}", self.name);
         }
 
-        if !is_git_rev(&self.nixpkgs.rev) {
-            bail!("nixpkgs rev must be a full hex commit hash");
-        }
-        if !is_sha256(&self.nixpkgs.sha256) {
-            bail!("nixpkgs sha256 must be nix32 (52 chars) or SRI (sha256-...)");
+        match &self.nixpkgs {
+            Some(_) if self.project_nix == Some(ProjectNix::Flake) => {
+                bail!("a flake pins its own nixpkgs; remove `nixpkgs`")
+            }
+            None if self.project_nix != Some(ProjectNix::Flake) => bail!("`nixpkgs` is missing"),
+            Some(pin) if !is_git_rev(&pin.rev) => {
+                bail!("nixpkgs rev must be a full hex commit hash")
+            }
+            Some(pin) if !is_sha256(&pin.sha256) => {
+                bail!("nixpkgs sha256 must be nix32 (52 chars) or SRI (sha256-...)")
+            }
+            _ => {}
         }
 
         match &self.src {
@@ -155,6 +162,10 @@ impl JobSpec {
                     bail!("invalid source hash: {hash:?}");
                 }
             }
+        }
+
+        if let Some(kind) = self.project_nix {
+            self.validate_project_nix(kind)?;
         }
 
         if self.cargo_vendor && !matches!(self.src, Source::Git { .. }) {
@@ -207,6 +218,33 @@ impl JobSpec {
         }
         Ok(())
     }
+
+    fn validate_project_nix(&self, kind: ProjectNix) -> Result<()> {
+        let Source::Git { url, hash, .. } = &self.src else {
+            bail!("project_nix needs a git source");
+        };
+        if !hash.starts_with("sha") {
+            bail!("project_nix needs an SRI source hash");
+        }
+        // they would become parameters of the flake reference
+        if kind == ProjectNix::Flake && url.contains(['?', '#']) {
+            bail!("a flake url must not contain '?' or '#': {url:?}");
+        }
+        let extra = !self.native_build_inputs.is_empty()
+            || !self.build_inputs.is_empty()
+            || self.cargo_vendor
+            || self.go_vendor_hash.is_some()
+            || !self.env.is_empty()
+            || [&self.configure, &self.build, &self.check, &self.install]
+                .iter()
+                .any(|s| !s.is_empty());
+        if extra {
+            bail!(
+                "project_nix builds the project as it is; remove the dependencies, env and steps"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -232,13 +270,13 @@ mod tests {
     #[test]
     fn rejects_bad_nixpkgs_rev_and_hash() {
         let mut s = hello();
-        s.nixpkgs.rev = "main".into();
+        s.nixpkgs.as_mut().unwrap().rev = "main".into();
         assert!(s.validate().is_err());
         let mut s = hello();
-        s.nixpkgs.rev = "abc123".into(); // hex but not a full commit
+        s.nixpkgs.as_mut().unwrap().rev = "abc123".into(); // hex but not a full commit
         assert!(s.validate().is_err());
         let mut s = hello();
-        s.nixpkgs.sha256 = "not-a-hash".into();
+        s.nixpkgs.as_mut().unwrap().sha256 = "not-a-hash".into();
         assert!(s.validate().is_err());
     }
 

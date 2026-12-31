@@ -246,7 +246,7 @@ fn spec_from_detection_validates_and_roundtrips() {
     assert_eq!(spec.name, "lz4");
     assert_eq!(spec.native_build_inputs, vec!["cmake"]);
     assert!(spec.build_inputs.is_empty());
-    assert_eq!(spec.nixpkgs.rev, DEFAULT_NIXPKGS_REV);
+    assert_eq!(spec.nixpkgs.as_ref().unwrap().rev, DEFAULT_NIXPKGS_REV);
     JobSpec::from_yaml(&spec.to_yaml().unwrap())
         .unwrap()
         .validate()

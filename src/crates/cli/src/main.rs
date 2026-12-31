@@ -226,7 +226,9 @@ fn print_summary(spec: &JobSpec, fetched: Option<&analyzer::Fetched>) {
     if let Some(Ok(a)) = fetched.map(|f| &f.analysis) {
         eprintln!("detected:  {}", a.provider);
     }
-    eprintln!("nixpkgs:   {}", spec.nixpkgs.rev);
+    if let Some(pin) = &spec.nixpkgs {
+        eprintln!("nixpkgs:   {}", pin.rev);
+    }
     eprintln!("tools:     {}", spec.native_build_inputs.join(" "));
     eprintln!("libs:      {}", spec.build_inputs.join(" "));
     if spec.cargo_vendor {

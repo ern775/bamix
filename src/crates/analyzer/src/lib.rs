@@ -212,12 +212,13 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
             .name
             .clone()
             .unwrap_or_else(|| source::repo_name(&fetched.url)),
-        nixpkgs: opts.nixpkgs.clone().unwrap_or_else(default_nixpkgs),
+        nixpkgs: Some(opts.nixpkgs.clone().unwrap_or_else(default_nixpkgs)),
         src: Source::Git {
             url: fetched.url.clone(),
             rev: fetched.rev.clone(),
             hash: fetched.hash.clone(),
         },
+        project_nix: None,
         native_build_inputs: plan.native_build_inputs,
         build_inputs: plan.build_inputs,
         cargo_vendor: plan.cargo_vendor,

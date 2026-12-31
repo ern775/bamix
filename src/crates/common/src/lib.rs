@@ -7,7 +7,7 @@ mod validate;
 
 pub use render::{RenderedJob, render};
 pub use result::{BuildFailure, BuildOutcome, BuildSuccess, ClosureEntry};
-pub use spec::{JobSpec, NixpkgsPin, SCHEMA_VERSION, Source};
+pub use spec::{JobSpec, NixpkgsPin, ProjectNix, SCHEMA_VERSION, Source};
 pub use validate::{check_https_url, is_git_rev};
 
 #[cfg(test)]
