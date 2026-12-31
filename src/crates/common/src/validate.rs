@@ -223,8 +223,8 @@ impl JobSpec {
         let Source::Git { url, hash, .. } = &self.src else {
             bail!("project_nix needs a git source");
         };
-        if !hash.starts_with("sha") {
-            bail!("project_nix needs an SRI source hash");
+        if kind == ProjectNix::Default && !hash.starts_with("sha") {
+            bail!("default.nix needs an SRI source hash");
         }
         // they would become parameters of the flake reference
         if kind == ProjectNix::Flake && url.contains(['?', '#']) {

@@ -131,11 +131,8 @@ fn render_project(spec: &JobSpec, project: ProjectNix) -> Result<RenderedJob> {
     };
     let (kind, default_nix) = match project {
         ProjectNix::Flake => {
-            let hash = hash
-                .replace('+', "%2B")
-                .replace('/', "%2F")
-                .replace('=', "%3D");
-            let reference = format!("git+{url}?rev={rev}&allRefs=1&narHash={hash}");
+            // no narHash: newer nix passes it on to git as part of the url
+            let reference = format!("git+{url}?rev={rev}&allRefs=1");
             (Kind::Flake { reference }, String::new())
         }
         ProjectNix::Default => {
@@ -420,7 +417,7 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--no-write-lock-file"));
         let reference = args.last().unwrap();
         assert!(reference.starts_with("git+https://"), "{reference}");
-        assert!(reference.contains("&narHash=sha256-"), "{reference}");
+        assert!(reference.ends_with("&allRefs=1"), "{reference}");
         assert!(!args.iter().any(|a| a == "--impure" || a == "-f"));
     }
 
