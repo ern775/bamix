@@ -294,19 +294,13 @@ pub async fn run_job_as(
 
     let work = WorkDir::create(opts.work_root.join(&job_id), opts.keep_workdir)?;
     rendered.write_to(&work.path)?;
-    let default_nix = work.path.join("default.nix");
 
     let started = Instant::now();
-    let mut build = nix_cmd(
-        opts,
-        &[
-            "build",
-            "-f",
-            &default_nix.to_string_lossy(),
-            "--json",
-            "-L",
-        ],
-    );
+    let mut build = nix_cmd(opts, &["build", "--json", "-L"]);
+    build
+        .args(rendered.build_args(&work.path))
+        // its entries would be readable by a restricted evaluation
+        .env_remove("NIX_PATH");
     match &opts.root_dir {
         Some(dir) => build.arg("--out-link").arg(dir.join(&job_id)),
         None => build.arg("--no-link"),

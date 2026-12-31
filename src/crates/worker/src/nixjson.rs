@@ -26,11 +26,13 @@ pub fn parse_build_json(s: &str) -> Result<(String, Option<String>)> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("`nix build --json` returned no entries"))?;
-    let out = first
-        .outputs
-        .get("out")
+    // a project's own package may have no `out` among the outputs it installs by default
+    let out = ["out", "bin"]
+        .iter()
+        .find_map(|name| first.outputs.get(*name))
+        .or_else(|| first.outputs.values().next())
         .cloned()
-        .ok_or_else(|| anyhow!("build result has no `out` output"))?;
+        .ok_or_else(|| anyhow!("build result has no outputs"))?;
     Ok((out, first.drv_path))
 }
 
@@ -168,7 +170,9 @@ mod tests {
         assert_eq!(out, "/nix/store/b-x");
         assert_eq!(drv.as_deref(), Some("/nix/store/a-x.drv"));
         assert!(parse_build_json("[]").is_err());
-        assert!(parse_build_json(r#"[{"outputs":{"dev":"/nix/store/c"}}]"#).is_err());
+        let split = r#"[{"outputs":{"bin":"/nix/store/c","man":"/nix/store/d"}}]"#;
+        assert_eq!(parse_build_json(split).unwrap().0, "/nix/store/c");
+        assert!(parse_build_json(r#"[{"outputs":{}}]"#).is_err());
     }
 
     #[test]
