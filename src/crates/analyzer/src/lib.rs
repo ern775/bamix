@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use common::{JobSpec, NixpkgsPin, SCHEMA_VERSION, Source, check_https_url};
+use common::{JobSpec, NixpkgsPin, ProjectNix, SCHEMA_VERSION, Source, check_https_url};
 
 pub use files::RepoFiles;
 pub use plan::{Analysis, BuildPlan, DepHint};
@@ -36,7 +36,8 @@ pub fn default_nixpkgs() -> NixpkgsPin {
 /// Decide how to build the checkout at `root`.
 ///
 /// 1. A `bamix.yaml` in the repo wins outright.
-/// 2. Otherwise the first matching provider (see `providers::all` for the order); other
+/// 2. Otherwise the repo's `flake.nix`, or else its `default.nix`, is built as it is.
+/// 3. Otherwise the first matching provider (see `providers::all` for the order); other
 ///    matches are listed in the notes so ambiguity is visible.
 pub fn analyze_dir(root: &Path) -> Result<Analysis> {
     let f = RepoFiles::new(root);
@@ -51,6 +52,25 @@ pub fn analyze_dir(root: &Path) -> Result<Analysis> {
             notes: vec!["using the repository's own bamix.yaml; detection skipped".into()],
             hints: vec![],
         });
+    }
+
+    for (file, kind) in [
+        ("flake.nix", ProjectNix::Flake),
+        ("default.nix", ProjectNix::Default),
+    ] {
+        if f.has(file) {
+            return Ok(Analysis {
+                provider: file.into(),
+                plan: BuildPlan {
+                    project_nix: Some(kind),
+                    ..BuildPlan::default()
+                },
+                notes: vec![format!(
+                    "building the project's own {file}; pass --build and --install to replace it"
+                )],
+                hints: vec![],
+            });
+        }
     }
 
     let providers = providers::all();
@@ -175,6 +195,10 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         Err(_) if manual => (BuildPlan::default(), vec![]),
         Err(why) => bail!("{why}"),
     };
+    // both steps given: the user wants their own build, not the project's Nix file
+    if manual && plan.project_nix.is_some() {
+        plan = BuildPlan::default();
+    }
 
     if opts.accept_hints {
         for h in &hints {
@@ -212,13 +236,16 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
             .name
             .clone()
             .unwrap_or_else(|| source::repo_name(&fetched.url)),
-        nixpkgs: Some(opts.nixpkgs.clone().unwrap_or_else(default_nixpkgs)),
+        nixpkgs: match plan.project_nix {
+            Some(ProjectNix::Flake) => opts.nixpkgs.clone(),
+            _ => Some(opts.nixpkgs.clone().unwrap_or_else(default_nixpkgs)),
+        },
         src: Source::Git {
             url: fetched.url.clone(),
             rev: fetched.rev.clone(),
             hash: fetched.hash.clone(),
         },
-        project_nix: None,
+        project_nix: plan.project_nix,
         native_build_inputs: plan.native_build_inputs,
         build_inputs: plan.build_inputs,
         cargo_vendor: plan.cargo_vendor,

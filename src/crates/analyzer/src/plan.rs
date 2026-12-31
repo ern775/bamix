@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
+use common::ProjectNix;
 use serde::{Deserialize, Serialize};
 
 /// What to build and how. Also the format of a repo's own `bamix.yaml` override file.
@@ -16,6 +17,9 @@ pub struct BuildPlan {
     pub build: String,
     pub check: String,
     pub install: String,
+    /// Set by detection only; `bamix.yaml` cannot ask for it.
+    #[serde(skip)]
+    pub project_nix: Option<ProjectNix>,
 }
 
 impl BuildPlan {

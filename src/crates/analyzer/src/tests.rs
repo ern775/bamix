@@ -431,3 +431,44 @@ fn git_dependencies_are_hashed_when_fetching() {
         "{why}"
     );
 }
+
+#[test]
+fn project_nix_files_come_before_every_build_system() {
+    let detected = |files: &[&str]| {
+        let t = tempfile::tempdir().unwrap();
+        for name in files {
+            std::fs::write(t.path().join(name), "").unwrap();
+        }
+        analyze_dir(t.path()).unwrap().provider
+    };
+    let all = ["flake.nix", "default.nix", "Cargo.toml", "Makefile"];
+    assert_eq!(detected(&all), "flake.nix");
+    assert_eq!(detected(&all[1..]), "default.nix");
+    assert_eq!(detected(&["flake.nix"]), "flake.nix");
+}
+
+#[test]
+fn project_nix_spec_is_replaced_only_by_both_steps() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("flake.nix"), "").unwrap();
+    let fetched = Fetched {
+        url: "https://example.com/a".into(),
+        rev: "0".repeat(40),
+        hash: "sha256-S9W/Quh7StBSLx7ofSaGPcOCOSoqHdm/bGnfEHAE/bk=".into(),
+        analysis: analyze_dir(t.path()).map_err(|e| e.to_string()),
+        cargo_git_hashes: Default::default(),
+        notes: vec![],
+    };
+    let spec = build_spec(&fetched, &SpecOptions::default()).unwrap();
+    assert_eq!(spec.project_nix, Some(ProjectNix::Flake));
+    assert!(spec.nixpkgs.is_none() && spec.build.is_empty());
+
+    let mut opts = SpecOptions {
+        build: Some("make".into()),
+        ..SpecOptions::default()
+    };
+    assert!(build_spec(&fetched, &opts).is_err());
+    opts.install = Some("make install".into());
+    let spec = build_spec(&fetched, &opts).unwrap();
+    assert!(spec.project_nix.is_none() && spec.nixpkgs.is_some());
+}
