@@ -30,6 +30,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+const RESULT_LINK: &str = "result";
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Analyze a repository and print the frozen job spec (YAML on stdout, summary on stderr).
@@ -45,7 +47,7 @@ enum Cmd {
         #[arg(long, default_value = "nix")]
         nix_bin: PathBuf,
     },
-    /// Build a repository URL or a job.yaml, here or on a paired worker.
+    /// Build a repository URL or a job.yaml, here or on a paired worker, and link ./result.
     Build {
         /// https:// URL (also GitHub /tree/<ref>) or path to a job.yaml
         target: String,
@@ -53,7 +55,7 @@ enum Cmd {
         spec: SpecArgs,
         #[command(flatten)]
         build: BuildArgs,
-        /// Build on this paired worker (name or address) and fetch the result to ./result
+        /// Build on this paired worker (name or address) and fetch the result
         #[arg(long, conflicts_with_all = ["work_dir", "keep_workdir", "no_sandbox_check"])]
         machine: Option<String>,
         /// Print the outcome as JSON on stdout (progress and logs stay on stderr)
@@ -333,8 +335,9 @@ fn load_spec(target: &str, args: &SpecArgs, nix_bin: &Path) -> Result<JobSpec> {
     }
 }
 
-async fn build(spec: &JobSpec, b: &BuildArgs) -> Result<BuildOutcome> {
+async fn build(spec: &JobSpec, b: &BuildArgs, out_link: Option<&Path>) -> Result<BuildOutcome> {
     let mut opts = RunOptions {
+        out_link: out_link.map(Path::to_path_buf),
         nix_bin: b.nix_bin.clone(),
         timeout: Duration::from_secs(b.timeout_secs),
         keep_workdir: b.keep_workdir,
@@ -369,12 +372,15 @@ async fn build_on(record: &Record, spec: &JobSpec, b: &BuildArgs) -> Result<Buil
 async fn fetch_result(record: &Record, out_path: &str, nix_bin: &Path) -> Result<()> {
     eprintln!();
     heading(&format!("fetching from {}", record.name));
-    let link = Path::new("result");
-    remote::fetch(record, out_path, nix_bin, link)
+    remote::fetch(record, out_path, nix_bin, Path::new(RESULT_LINK))
         .await
         .with_context(|| pair::trust_hint(record))?;
-    eprintln!("result:  ./result -> {out_path}");
+    print_result_link(out_path);
     Ok(())
+}
+
+fn print_result_link(out_path: &str) {
+    eprintln!("result:  ./{RESULT_LINK} -> {out_path}");
 }
 
 fn report(outcome: &BuildOutcome) {
@@ -488,11 +494,14 @@ async fn real_main() -> Result<ExitCode> {
             let frozen = load_spec(&target, &spec, &b.nix_bin)?;
             let outcome = match &record {
                 Some(record) => build_on(record, &frozen, &b).await?,
-                None => self::build(&frozen, &b).await?,
+                None => self::build(&frozen, &b, Some(Path::new(RESULT_LINK))).await?,
             };
             report(&outcome);
-            if let (Some(record), BuildOutcome::Succeeded(ok)) = (&record, &outcome) {
-                fetch_result(record, &ok.out_path, &b.nix_bin).await?;
+            if let BuildOutcome::Succeeded(ok) = &outcome {
+                match &record {
+                    Some(record) => fetch_result(record, &ok.out_path, &b.nix_bin).await?,
+                    None => print_result_link(&ok.out_path),
+                }
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -510,7 +519,7 @@ async fn real_main() -> Result<ExitCode> {
             args,
         } => {
             let frozen = load_spec(&target, &spec, &b.nix_bin)?;
-            let outcome = self::build(&frozen, &b).await?;
+            let outcome = self::build(&frozen, &b, None).await?;
             report(&outcome);
             let BuildOutcome::Succeeded(ok) = outcome else {
                 return Ok(ExitCode::from(1));

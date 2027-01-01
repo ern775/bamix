@@ -44,12 +44,15 @@ fn fake_nix_with_program(dir: &Path, build_exit: i32, program: &str) -> std::pat
     std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let out = out.display();
+    let args = dir.join("build.args");
+    let args = args.display();
     let script = format!(
         r#"#!/bin/sh
 case "$*" in
   *"config show"*) echo "sandbox = true" ;;
   *" path-info "*) echo '{{"{out}":{{"narSize":10,"references":[]}}}}' ;;
   *" build "*)
+    echo "$*" > "{args}"
     echo "fake building" >&2
     [ {build_exit} -ne 0 ] && {{ echo "error: Cannot build '/nix/store/x-hello-c.drv'." >&2; exit {build_exit}; }}
     echo '[{{"drvPath":"/nix/store/x-hello-c.drv","outputs":{{"out":"{out}"}}}}]' ;;
@@ -156,6 +159,27 @@ fn build_json_prints_the_outcome_on_stdout() {
         json["out_path"],
         tmp.path().join("out").display().to_string()
     );
+}
+
+#[test]
+fn build_links_the_result_and_run_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let nix = fake_nix(tmp.path(), 0);
+    let build_args = || std::fs::read_to_string(tmp.path().join("build.args")).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_bamix"))
+        .args(["build", JOB, "--nix-bin"])
+        .arg(&nix)
+        .arg("--work-dir")
+        .arg(tmp.path().join("work"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(build_args().trim_end().ends_with("--out-link result"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("result:  ./result -> "));
+
+    assert!(bamix(tmp.path(), &nix).output().unwrap().status.success());
+    assert!(build_args().trim_end().ends_with("--no-link"));
 }
 
 #[test]
