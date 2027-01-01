@@ -22,6 +22,8 @@ pub struct FetchOptions {
     pub timeout: Duration,
     /// nix binary used for `nix hash path`.
     pub nix_bin: PathBuf,
+    /// Called when a step of the analysis starts, and again with its duration when it ends.
+    pub progress: fn(&str, Option<Duration>),
 }
 
 impl Default for FetchOptions {
@@ -30,7 +32,18 @@ impl Default for FetchOptions {
             allow_local: false,
             timeout: Duration::from_secs(600),
             nix_bin: "nix".into(),
+            progress: |_, _| {},
         }
+    }
+}
+
+impl FetchOptions {
+    pub(crate) fn step<T>(&self, what: &str, work: impl FnOnce() -> T) -> T {
+        (self.progress)(what, None);
+        let started = Instant::now();
+        let result = work();
+        (self.progress)(what, Some(started.elapsed()));
+        result
     }
 }
 

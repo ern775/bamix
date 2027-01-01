@@ -294,7 +294,15 @@ fn print_summary(spec: &JobSpec, fetched: Option<&analyzer::Fetched>) {
 fn fetch_options(nix_bin: &Path) -> FetchOptions {
     FetchOptions {
         nix_bin: nix_bin.to_path_buf(),
+        progress: print_step,
         ..FetchOptions::default()
+    }
+}
+
+fn print_step(what: &str, took: Option<Duration>) {
+    match took {
+        None => eprint!("{what} ... "),
+        Some(took) => eprintln!("{:.1}s", took.as_secs_f32()),
     }
 }
 

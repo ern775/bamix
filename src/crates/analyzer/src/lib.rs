@@ -142,9 +142,11 @@ pub fn fetch_and_analyze(
     url: &str,
     reference: Option<&str>,
 ) -> Result<Fetched> {
-    let rev = source::resolve_rev(opts, url, reference)?;
+    let rev = opts.step("resolving", || source::resolve_rev(opts, url, reference))?;
     let tmp = tempfile::tempdir().context("cannot create temp dir")?;
-    source::fetch_checkout(opts, url, &rev, tmp.path())?;
+    opts.step("fetching", || {
+        source::fetch_checkout(opts, url, &rev, tmp.path())
+    })?;
 
     let mut notes = Vec::new();
     if source::has_submodules(tmp.path()) {
@@ -156,8 +158,8 @@ pub fn fetch_and_analyze(
     let mut python_wheels = Vec::new();
     let mut node_packages = Vec::new();
     let mut node_dev_packages = Vec::new();
-    let analysis = analyze_dir(tmp.path())
-        .and_then(|a| {
+    let mut inspect = || {
+        analyze_dir(tmp.path()).and_then(|a| {
             if a.plan.cargo_vendor {
                 let lock = RepoFiles::new(tmp.path())
                     .read_override("Cargo.lock")?
@@ -198,8 +200,11 @@ pub fn fetch_and_analyze(
             }
             Ok(a)
         })
+    };
+    let analysis = opts
+        .step("analyzing", &mut inspect)
         .map_err(|e| format!("{e:#}"));
-    let hash = source::hash_checkout(opts, tmp.path())?;
+    let hash = opts.step("hashing", || source::hash_checkout(opts, tmp.path()))?;
     Ok(Fetched {
         url: url.into(),
         rev,
@@ -339,7 +344,8 @@ pub fn analyze_url(
     let fetched = fetch_and_analyze(fetch, url, reference)?;
     let mut spec = build_spec(&fetched, opts)?;
     if spec.go_vendor_hash.is_some() {
-        spec.go_vendor_hash = Some(go::vendor_hash(fetch, &spec)?);
+        let hash = fetch.step("fetching Go modules", || go::vendor_hash(fetch, &spec))?;
+        spec.go_vendor_hash = Some(hash);
     }
     Ok((spec, fetched))
 }
