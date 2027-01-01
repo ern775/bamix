@@ -236,6 +236,9 @@ fn print_summary(spec: &JobSpec, fetched: Option<&analyzer::Fetched>) {
     if spec.cargo_vendor {
         eprintln!("crates:    from Cargo.lock");
     }
+    if !spec.python_wheels.is_empty() {
+        eprintln!("wheels:    {} from uv.lock", spec.python_wheels.len());
+    }
     if let Some(hash) = &spec.go_vendor_hash {
         eprintln!("modules:   {hash}");
     }

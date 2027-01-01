@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 
 const MAX_READ_BYTES: u64 = 512 * 1024;
+/// `uv.lock` lists every wheel of every package.
+const MAX_LOCK_BYTES: u64 = 8 * 1024 * 1024;
 
 pub struct RepoFiles {
     root: PathBuf,
@@ -40,6 +42,15 @@ impl RepoFiles {
     /// exists but cannot be used (symlink, too large, not a regular file) is an error, so the
     /// override is never skipped silently.
     pub fn read_override(&self, rel: &str) -> Result<Option<String>> {
+        self.read_strict(rel, MAX_READ_BYTES)
+    }
+
+    /// Like `read_override`, with room for a large lock file.
+    pub fn read_lock(&self, rel: &str) -> Result<Option<String>> {
+        self.read_strict(rel, MAX_LOCK_BYTES)
+    }
+
+    fn read_strict(&self, rel: &str, max: u64) -> Result<Option<String>> {
         let path = self.root.join(rel);
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -52,8 +63,8 @@ impl RepoFiles {
         if !meta.file_type().is_file() {
             bail!("{rel} is not a regular file");
         }
-        if meta.len() > MAX_READ_BYTES {
-            bail!("{rel} is larger than {} KiB", MAX_READ_BYTES / 1024);
+        if meta.len() > max {
+            bail!("{rel} is larger than {} KiB", max / 1024);
         }
         let bytes = std::fs::read(&path).with_context(|| format!("cannot read {rel}"))?;
         String::from_utf8(bytes)

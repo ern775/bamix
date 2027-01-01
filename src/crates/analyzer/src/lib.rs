@@ -11,12 +11,13 @@ mod plan;
 mod providers;
 mod python;
 pub mod source;
+mod uv;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use common::{JobSpec, NixpkgsPin, ProjectNix, SCHEMA_VERSION, Source, check_https_url};
+use common::{JobSpec, NixpkgsPin, ProjectNix, SCHEMA_VERSION, Source, Wheel, check_https_url};
 
 pub use files::RepoFiles;
 pub use plan::{Analysis, BuildPlan, DepHint};
@@ -125,6 +126,7 @@ pub struct Fetched {
     /// `Err` holds the reason detection failed; manual overrides can still rescue it.
     pub analysis: std::result::Result<Analysis, String>,
     pub cargo_git_hashes: BTreeMap<String, String>,
+    pub python_wheels: Vec<Wheel>,
     pub notes: Vec<String>,
 }
 
@@ -145,6 +147,7 @@ pub fn fetch_and_analyze(
         );
     }
     let mut cargo_git_hashes = BTreeMap::new();
+    let mut python_wheels = Vec::new();
     let analysis = analyze_dir(tmp.path())
         .and_then(|a| {
             if a.plan.cargo_vendor {
@@ -152,6 +155,19 @@ pub fn fetch_and_analyze(
                     .read_override("Cargo.lock")?
                     .context("cargo_vendor needs a Cargo.lock in the repository")?;
                 cargo_git_hashes = cargo::git_hashes(opts, &lock)?;
+            }
+            if a.plan.python_vendor {
+                let lock = RepoFiles::new(tmp.path())
+                    .read_lock("uv.lock")?
+                    .context("python_vendor needs a uv.lock in the repository")?;
+                let locked = uv::wheels(&lock)?;
+                if !locked.skipped.is_empty() {
+                    notes.push(format!(
+                        "no pure-Python wheel for: {}; the build fails if one of them is needed",
+                        locked.skipped.join(", ")
+                    ));
+                }
+                python_wheels = locked.wheels;
             }
             Ok(a)
         })
@@ -163,6 +179,7 @@ pub fn fetch_and_analyze(
         hash,
         analysis,
         cargo_git_hashes,
+        python_wheels,
         notes,
     })
 }
@@ -252,7 +269,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         cargo_vendor: plan.cargo_vendor,
         cargo_git_hashes: fetched.cargo_git_hashes.clone(),
         go_vendor_hash: plan.go_vendor.then(|| go::UNKNOWN_HASH.into()),
-        python_wheels: Vec::new(),
+        python_wheels: fetched.python_wheels.clone(),
         env: plan.env,
         configure: plan.configure,
         build: plan.build,

@@ -228,6 +228,7 @@ fn fetched(analysis: std::result::Result<Analysis, String>) -> Fetched {
         hash: "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".into(),
         analysis,
         cargo_git_hashes: BTreeMap::new(),
+        python_wheels: vec![],
         notes: vec![],
     }
 }
@@ -386,11 +387,27 @@ fn python_plan_takes_the_build_backend_from_pyproject() {
 }
 
 #[test]
+fn python_dependencies_come_from_the_lock_file() {
+    let toml = "[project]\ndependencies = [\"click\"]\n";
+    let a = analyze(&[("pyproject.toml", toml), ("uv.lock", "")]).unwrap();
+    assert!(a.plan.python_vendor);
+    assert!(a.plan.install.contains("$pythonWheels"));
+
+    let mut f = fetched(Ok(a));
+    f.python_wheels = vec![common::Wheel {
+        url: "https://example.com/click-8.0-py3-none-any.whl".into(),
+        sha256: "a".repeat(64),
+    }];
+    let spec = build_spec(&f, &SpecOptions::default()).unwrap();
+    assert_eq!(spec.python_wheels, f.python_wheels);
+}
+
+#[test]
 fn python_projects_that_need_more_are_refused() {
     for (toml, why) in [
         ("[tool.poetry]\n", "no [project] table"),
-        ("[project]\ndependencies = [\"click\"]\n", "dependencies"),
-        ("[project]\ndynamic = [\"dependencies\"]\n", "dependencies"),
+        ("[project]\ndependencies = [\"click\"]\n", "uv.lock"),
+        ("[project]\ndynamic = [\"dependencies\"]\n", "uv.lock"),
         (
             "[build-system]\nrequires = [\"setuptools-scm\"]\n[project]\n",
             "setuptools-scm",
@@ -496,6 +513,7 @@ fn project_nix_spec_is_replaced_only_by_both_steps() {
         hash: "sha256-S9W/Quh7StBSLx7ofSaGPcOCOSoqHdm/bGnfEHAE/bk=".into(),
         analysis: analyze_dir(t.path()).map_err(|e| e.to_string()),
         cargo_git_hashes: Default::default(),
+        python_wheels: vec![],
         notes: vec![],
     };
     let spec = build_spec(&fetched, &SpecOptions::default()).unwrap();

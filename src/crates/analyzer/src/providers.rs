@@ -325,10 +325,16 @@ impl Provider for Python {
     }
 
     fn plan(&self, f: &RepoFiles) -> Result<Planned> {
-        let backends = f
+        let needs = f
             .read_override("pyproject.toml")?
             .context("there is no pyproject.toml")
-            .and_then(|text| python::backends(&text))
+            .and_then(|text| python::requirements(&text))
+            .and_then(|needs| {
+                if needs.has_dependencies && !f.has("uv.lock") {
+                    bail!("it has dependencies but no uv.lock; run `uv lock` and commit it");
+                }
+                Ok(needs)
+            })
             .map_err(|e| {
                 anyhow!(
                     "detected a python project that cannot be built: {e:#}. Commit a \
@@ -339,20 +345,30 @@ impl Provider for Python {
             ["python3", "python3Packages.pip", "makeWrapper"]
                 .map(String::from)
                 .to_vec();
-        native_build_inputs.extend(backends);
+        native_build_inputs.extend(needs.backends);
+        // `--ignore-installed`: what the build backend brought along is not part of the result
+        let dependencies = if needs.has_dependencies {
+            "python3 -m pip install --ignore-installed --no-index --no-cache-dir \
+             --find-links=\"$pythonWheels\" --prefix=\"$PREFIX\" bamix-dist/*.whl\n"
+        } else {
+            ""
+        };
         Ok(Planned {
             plan: BuildPlan {
                 native_build_inputs,
+                python_vendor: needs.has_dependencies,
                 build: "python3 -m pip wheel --no-deps --no-build-isolation --no-index \
                         --no-cache-dir -w bamix-dist .\n"
                     .into(),
                 // the programs have to find the modules installed next to them
-                install: "python3 -m pip install --no-deps --no-index --no-cache-dir \
+                install: format!(
+                    "python3 -m pip install --no-deps --no-index --no-cache-dir \
                           --prefix=\"$PREFIX\" bamix-dist/*.whl\n\
                           if [ -z \"$(ls -A \"$PREFIX/bin\" 2>/dev/null)\" ]; then echo 'no program was installed' >&2; exit 1; fi\n\
-                          site=\"$PREFIX/$(python3 -c 'import sysconfig; print(sysconfig.get_path(\"purelib\", vars={\"base\": \"\"}).lstrip(\"/\"))')\"\n\
+                          {dependencies}\
+                          site=\"$PREFIX/$(python3 -c 'import sysconfig; print(sysconfig.get_path(\"purelib\", vars={{\"base\": \"\"}}).lstrip(\"/\"))')\"\n\
                           for program in \"$PREFIX\"/bin/*; do wrapProgram \"$program\" --prefix PYTHONPATH : \"$site\"; done\n"
-                    .into(),
+                ),
                 ..BuildPlan::default()
             },
             notes: vec![],

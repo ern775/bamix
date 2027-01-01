@@ -45,20 +45,24 @@ fn name(requirement: &str) -> String {
         .replace(['_', '.'], "-")
 }
 
-/// The nixpkgs packages the project's build backend needs.
-pub fn backends(pyproject: &str) -> Result<Vec<String>> {
+pub struct Requirements {
+    /// The nixpkgs packages the project's build backend needs.
+    pub backends: Vec<String>,
+    pub has_dependencies: bool,
+}
+
+pub fn requirements(pyproject: &str) -> Result<Requirements> {
     let p: PyProject = toml::from_str(pyproject).context("pyproject.toml is invalid")?;
     let Some(project) = p.project else {
         bail!("pyproject.toml has no [project] table, so its dependencies are unknown");
     };
-    if !project.dependencies.is_empty() || project.dynamic.iter().any(|d| d == "dependencies") {
-        bail!("it has dependencies, which are not supported yet");
-    }
+    let has_dependencies =
+        !project.dependencies.is_empty() || project.dynamic.iter().any(|d| d == "dependencies");
     let requires = match p.build_system {
         Some(b) => b.requires,
         None => vec!["setuptools".into()],
     };
-    requires
+    let backends = requires
         .iter()
         .map(|r| {
             let name = name(r);
@@ -67,5 +71,9 @@ pub fn backends(pyproject: &str) -> Result<Vec<String>> {
             }
             Ok(format!("python3Packages.{name}"))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok(Requirements {
+        backends,
+        has_dependencies,
+    })
 }
