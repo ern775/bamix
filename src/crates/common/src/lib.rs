@@ -8,7 +8,8 @@ mod validate;
 pub use render::{RenderedJob, render};
 pub use result::{BuildFailure, BuildOutcome, BuildSuccess, ClosureEntry};
 pub use spec::{
-    Arch, JobSpec, NixpkgsPin, ProjectNix, PythonTag, SCHEMA_VERSION, Source, Target, Wheel,
+    Arch, JobSpec, NixpkgsPin, NodePackage, ProjectNix, PythonTag, SCHEMA_VERSION, Source, Target,
+    Wheel,
 };
 pub use validate::{check_https_url, is_git_rev};
 

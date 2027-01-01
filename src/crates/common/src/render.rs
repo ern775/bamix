@@ -8,7 +8,9 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::spec::{Arch, JobSpec, NixpkgsPin, ProjectNix, PythonTag, Source, Target, Wheel};
+use crate::spec::{
+    Arch, JobSpec, NixpkgsPin, NodePackage, ProjectNix, PythonTag, Source, Target, Wheel,
+};
 
 pub(crate) fn nix_string(s: &str) -> String {
     let mut out = String::from("\"");
@@ -233,6 +235,26 @@ fn python_wheels(wheels: &[Wheel]) -> String {
     )
 }
 
+/// The `.tgz` suffix keeps a package from being in the way of the ones nested inside it.
+fn node_packages(packages: &[NodePackage]) -> String {
+    if packages.is_empty() {
+        return String::new();
+    }
+    let entries: String = packages
+        .iter()
+        .map(|p| {
+            format!(
+                "    {{\n      name = {};\n      path = pkgs.fetchurl {{\n        \
+                 name = \"package.tgz\";\n        url = {};\n        hash = {};\n      }};\n    }}\n",
+                nix_string(&format!("{}.tgz", p.path)),
+                nix_string(&p.url),
+                nix_string(&p.integrity)
+            )
+        })
+        .collect();
+    format!("  nodePackages = pkgs.linkFarm \"node-packages\" [\n{entries}  ];\n")
+}
+
 pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
     spec.validate()?;
     if let Some(project) = spec.project_nix {
@@ -314,6 +336,7 @@ pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
         });
 
     let python_wheels = python_wheels(&spec.python_wheels);
+    let node_packages = node_packages(&spec.node_packages);
 
     let default_nix = format!(
         r#"let
@@ -326,7 +349,7 @@ in
 pkgs.stdenv.mkDerivation {{
   name = {name};
   inherit src;
-{cargo_deps}{go_modules}{python_wheels}  nativeBuildInputs = [ {native} ];
+{cargo_deps}{go_modules}{python_wheels}{node_packages}  nativeBuildInputs = [ {native} ];
   buildInputs = [ {build} ];
   PREFIX = placeholder "out";
 {phases}}}
@@ -466,6 +489,25 @@ mod tests {
         let nix = render(&s).unwrap().default_nix;
         assert!(nix.contains("pythonWheels = pkgs.linkFarm"), "{nix}");
         assert!(nix.contains(r#"name = "a-1.0-py3-none-any.whl";"#), "{nix}");
+    }
+
+    #[test]
+    fn node_packages_are_fetched_by_their_integrity() {
+        let mut s = hello();
+        assert!(!render(&s).unwrap().default_nix.contains("nodePackages"));
+        assert!(!s.to_yaml().unwrap().contains("node_packages"));
+        let integrity = format!("sha512-{}", "a".repeat(88));
+        s.node_packages = vec![crate::NodePackage {
+            path: "node_modules/@s/a".into(),
+            url: "https://example.com/a.tgz".into(),
+            integrity: integrity.clone(),
+        }];
+        let nix = render(&s).unwrap().default_nix;
+        assert!(
+            nix.contains("nodePackages = pkgs.linkFarm") && nix.contains(&integrity),
+            "{nix}"
+        );
+        assert!(nix.contains(r#"name = "node_modules/@s/a.tgz";"#), "{nix}");
     }
 
     fn project(kind: ProjectNix) -> JobSpec {

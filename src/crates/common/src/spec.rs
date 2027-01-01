@@ -113,6 +113,17 @@ pub enum PythonTag {
     AtLeast(u32),
 }
 
+/// A dependency from a `package-lock.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePackage {
+    /// Where it is installed in the project, e.g. `node_modules/a/node_modules/b`.
+    pub path: String,
+    pub url: String,
+    /// SRI, as lock files record it.
+    pub integrity: String,
+}
+
 /// The project's own Nix file, built instead of a derivation made by bamix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -155,6 +166,9 @@ pub struct JobSpec {
     /// Python dependencies, which the build finds in `$pythonWheels`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub python_wheels: Vec<Wheel>,
+    /// Node dependencies, which the build finds in `$nodePackages` as `<path>.tgz`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_packages: Vec<NodePackage>,
     /// Extra environment variables exported before every phase script.
     #[serde(default)]
     pub env: BTreeMap<String, String>,

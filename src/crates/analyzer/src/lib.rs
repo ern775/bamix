@@ -283,6 +283,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         cargo_git_hashes: fetched.cargo_git_hashes.clone(),
         go_vendor_hash: plan.go_vendor.then(|| go::UNKNOWN_HASH.into()),
         python_wheels: fetched.python_wheels.clone(),
+        node_packages: Vec::new(),
         env: plan.env,
         configure: plan.configure,
         build: plan.build,

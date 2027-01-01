@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 
-use crate::spec::{JobSpec, ProjectNix, SCHEMA_VERSION, Source, Wheel};
+use crate::spec::{JobSpec, NodePackage, ProjectNix, SCHEMA_VERSION, Source, Wheel};
 
 pub const MAX_PACKAGES: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
@@ -14,6 +14,7 @@ pub const MAX_NAME_LEN: usize = 100;
 pub const MAX_ENV_VARS: usize = 64;
 pub const MAX_ENV_VALUE_BYTES: usize = 4096;
 pub const MAX_WHEELS: usize = 2048;
+pub const MAX_NODE_PACKAGES: usize = 4096;
 
 pub(crate) fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
@@ -133,6 +134,57 @@ fn check_wheels(wheels: &[Wheel]) -> Result<()> {
     Ok(())
 }
 
+/// `node_modules/<name>`, nested any number of times, where a name may have an `@scope/`.
+fn is_node_path(path: &str) -> bool {
+    let plain = |s: &str| {
+        !s.is_empty() && !s.starts_with('.') && s.chars().all(|c| is_ident_char(c) || c == '~')
+    };
+    let mut segments = path.split('/');
+    loop {
+        if segments.next() != Some("node_modules") {
+            return false;
+        }
+        let Some(mut name) = segments.next() else {
+            return false;
+        };
+        if let Some(scope) = name.strip_prefix('@') {
+            if !plain(scope) {
+                return false;
+            }
+            name = segments.next().unwrap_or_default();
+        }
+        if !plain(name) {
+            return false;
+        }
+        if segments.clone().next().is_none() {
+            return true;
+        }
+    }
+}
+
+fn check_node_packages(packages: &[NodePackage]) -> Result<()> {
+    if packages.len() > MAX_NODE_PACKAGES {
+        bail!(
+            "too many node packages ({} > {MAX_NODE_PACKAGES})",
+            packages.len()
+        );
+    }
+    let mut paths = BTreeSet::new();
+    for p in packages {
+        if p.path.len() > 512 || !is_node_path(&p.path) {
+            bail!("invalid node package path: {:?}", p.path);
+        }
+        check_https_url(&p.url)?;
+        if !is_source_hash(&p.integrity) {
+            bail!("invalid integrity for {}: {:?}", p.path, p.integrity);
+        }
+        if !paths.insert(&p.path) {
+            bail!("node package listed twice: {}", p.path);
+        }
+    }
+    Ok(())
+}
+
 fn check_script(what: &str, text: &str) -> Result<()> {
     if text.len() > MAX_SCRIPT_BYTES {
         bail!(
@@ -223,6 +275,7 @@ impl JobSpec {
         }
 
         check_wheels(&self.python_wheels)?;
+        check_node_packages(&self.node_packages)?;
 
         let n_pkgs = self.native_build_inputs.len() + self.build_inputs.len();
         if n_pkgs > MAX_PACKAGES {
@@ -269,6 +322,7 @@ impl JobSpec {
             || self.cargo_vendor
             || self.go_vendor_hash.is_some()
             || !self.python_wheels.is_empty()
+            || !self.node_packages.is_empty()
             || !self.env.is_empty()
             || [&self.configure, &self.build, &self.check, &self.install]
                 .iter()
@@ -374,6 +428,38 @@ mod tests {
             assert!(s.validate().is_err(), "accepted {bad:?}");
         }
         s.python_wheels = vec![good.clone(), good];
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn node_packages_stay_inside_node_modules() {
+        let package = |path: &str| NodePackage {
+            path: path.into(),
+            url: "https://example.com/a.tgz".into(),
+            integrity: format!("sha512-{}", "a".repeat(88)),
+        };
+        let mut s = hello();
+        s.node_packages = vec![
+            package("node_modules/a"),
+            package("node_modules/@s/b/node_modules/JSONStream"),
+        ];
+        s.validate().unwrap();
+
+        for bad in [
+            "a",
+            "node_modules",
+            "node_modules/..",
+            "node_modules/a/..",
+            "node_modules/a/b",
+            "node_modules/@s",
+            "node_modules//a",
+            "node_modules/a b",
+            "/node_modules/a",
+        ] {
+            s.node_packages = vec![package(bad)];
+            assert!(s.validate().is_err(), "accepted {bad:?}");
+        }
+        s.node_packages = vec![package("node_modules/a"), package("node_modules/a")];
         assert!(s.validate().is_err());
     }
 
