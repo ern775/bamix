@@ -230,6 +230,28 @@ fn python_wheels(wheels: &[Wheel]) -> String {
     )
 }
 
+/// The url's last segment as a store name, which the build log shows.
+fn fetch_name(url: &str) -> String {
+    let last = url.rsplit('/').next().unwrap_or_default();
+    let name: String = last
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "+-._?=".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(200)
+        .collect();
+    let name = name.trim_start_matches('.');
+    if name.is_empty() {
+        "package.tgz".into()
+    } else {
+        name.into()
+    }
+}
+
 /// The `.tgz` suffix keeps a package from being in the way of the ones nested inside it.
 fn node_packages(var: &str, dir: &str, packages: &[NodePackage]) -> String {
     if packages.is_empty() {
@@ -243,8 +265,9 @@ fn node_packages(var: &str, dir: &str, packages: &[NodePackage]) -> String {
             });
             format!(
                 "    {{\n      name = {};\n{fits}      path = pkgs.fetchurl {{\n        \
-                 name = \"package.tgz\";\n        url = {};\n        hash = {};\n      }};\n    }}\n",
+                 name = {};\n        url = {};\n        hash = {};\n      }};\n    }}\n",
                 nix_string(&format!("{}.tgz", p.path)),
+                nix_string(&fetch_name(&p.url)),
                 nix_string(&p.url),
                 nix_string(&p.integrity)
             )
@@ -527,6 +550,9 @@ mod tests {
         );
         assert!(nix.contains(r#"name = "node_modules/@s/a.tgz";"#), "{nix}");
         assert!(!nix.contains("nodeDevPackages"), "{nix}");
+        assert!(nix.contains(r#"name = "a.tgz";"#), "{nix}");
+        assert_eq!(fetch_name("https://example.com/.a%20b.tgz"), "a-20b.tgz");
+        assert_eq!(fetch_name("https://example.com/"), "package.tgz");
 
         s.node_dev_packages = std::mem::take(&mut s.node_packages);
         let nix = render(&s).unwrap().default_nix;
