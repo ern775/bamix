@@ -48,6 +48,69 @@ impl Wheel {
         let last = self.url.rsplit('/').next().unwrap_or_default();
         last.replace("%2B", "+").replace("%2b", "+")
     }
+
+    /// Read from the tags in the file name. `None` if no CPython 3 on x86_64 or aarch64 Linux
+    /// with glibc can install it.
+    pub fn target(&self) -> Option<Target> {
+        let name = self.file_name();
+        let mut tags = name.strip_suffix(".whl")?.rsplit('-');
+        let (platform, abi, python) = (tags.next()?, tags.next()?, tags.next()?);
+        if platform == "any" {
+            return (abi == "none").then_some(Target {
+                arch: None,
+                python: PythonTag::Any,
+            });
+        }
+        let arch = platform
+            .split('.')
+            .filter(|p| p.starts_with("manylinux"))
+            .find_map(|p| {
+                if p.ends_with("_x86_64") {
+                    Some(Arch::X86_64)
+                } else {
+                    p.ends_with("_aarch64").then_some(Arch::Aarch64)
+                }
+            })?;
+        let minor = python
+            .split('.')
+            .filter_map(|t| t.strip_prefix("cp3")?.parse().ok())
+            .min();
+        let python = if abi.split('.').any(|a| a == "abi3") {
+            PythonTag::AtLeast(minor?)
+        } else if abi == "none" && python.split('.').any(|t| t == "py3") {
+            PythonTag::Any
+        } else if abi == "none" || abi == python {
+            PythonTag::Only(minor?)
+        } else {
+            return None;
+        };
+        Some(Target {
+            arch: Some(arch),
+            python,
+        })
+    }
+}
+
+/// The builders a wheel can be installed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    /// `None` for a wheel without compiled code.
+    pub arch: Option<Arch>,
+    pub python: PythonTag,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
+}
+
+/// Minor versions of CPython 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PythonTag {
+    Any,
+    Only(u32),
+    AtLeast(u32),
 }
 
 /// The project's own Nix file, built instead of a derivation made by bamix.

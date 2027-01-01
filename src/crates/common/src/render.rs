@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::spec::{JobSpec, NixpkgsPin, ProjectNix, Source};
+use crate::spec::{Arch, JobSpec, NixpkgsPin, ProjectNix, PythonTag, Source, Target, Wheel};
 
 pub(crate) fn nix_string(s: &str) -> String {
     let mut out = String::from("\"");
@@ -180,6 +180,59 @@ fn pkg_list(pkgs: &[String]) -> String {
         .join(" ")
 }
 
+/// The Nix condition under which the builder can install a wheel of `target`.
+fn wheel_condition(target: Target) -> Option<String> {
+    let arch = target.arch.map(|a| match a {
+        Arch::X86_64 => "pkgs.stdenv.hostPlatform.isx86_64".to_string(),
+        Arch::Aarch64 => "pkgs.stdenv.hostPlatform.isAarch64".to_string(),
+    });
+    let python = match target.python {
+        PythonTag::Any => None,
+        PythonTag::Only(m) => Some(format!("pkgs.python3.pythonVersion == \"3.{m}\"")),
+        PythonTag::AtLeast(m) => Some(format!(
+            "pkgs.lib.versionAtLeast pkgs.python3.pythonVersion \"3.{m}\""
+        )),
+    };
+    let parts: Vec<String> = [arch, python].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" && "))
+}
+
+/// `linkFarm` only links, and so only fetches, the wheels that the filter keeps.
+fn python_wheels(wheels: &[Wheel]) -> String {
+    if wheels.is_empty() {
+        return String::new();
+    }
+    let entries: String = wheels
+        .iter()
+        .map(|w| {
+            let name = nix_string(&w.file_name());
+            let fits = w
+                .target()
+                .and_then(wheel_condition)
+                .map_or_else(String::new, |c| format!("      fits = {c};\n"));
+            format!(
+                "    {{\n      name = {name};\n{fits}      path = pkgs.fetchurl {{\n        \
+                 name = {name};\n        url = {};\n        sha256 = {};\n      }};\n    }}\n",
+                nix_string(&w.url),
+                nix_string(&w.sha256)
+            )
+        })
+        .collect();
+    // stripping can corrupt the libraries that compiled wheels ship
+    let strip = if wheels
+        .iter()
+        .any(|w| w.target().is_some_and(|t| t.arch.is_some()))
+    {
+        "  dontStrip = true;\n"
+    } else {
+        ""
+    };
+    format!(
+        "  pythonWheels = pkgs.linkFarm \"python-wheels\" (builtins.filter (w: w.fits or true) [\n\
+         {entries}  ]);\n{strip}"
+    )
+}
+
 pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
     spec.validate()?;
     if let Some(project) = spec.project_nix {
@@ -260,24 +313,7 @@ pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
             )
         });
 
-    let wheels: String = spec
-        .python_wheels
-        .iter()
-        .map(|w| {
-            let name = nix_string(&w.file_name());
-            format!(
-                "    {{\n      name = {name};\n      path = pkgs.fetchurl {{\n        \
-                 name = {name};\n        url = {};\n        sha256 = {};\n      }};\n    }}\n",
-                nix_string(&w.url),
-                nix_string(&w.sha256)
-            )
-        })
-        .collect();
-    let python_wheels = if wheels.is_empty() {
-        wheels
-    } else {
-        format!("  pythonWheels = pkgs.linkFarm \"python-wheels\" [\n{wheels}  ];\n")
-    };
+    let python_wheels = python_wheels(&spec.python_wheels);
 
     let default_nix = format!(
         r#"let
@@ -442,6 +478,36 @@ mod tests {
             s.nixpkgs = None;
         }
         s
+    }
+
+    #[test]
+    fn compiled_wheels_are_selected_for_the_builder() {
+        let wheel = |tags: &str| crate::Wheel {
+            url: format!("https://example.com/a-1.0-{tags}.whl"),
+            sha256: "a".repeat(64),
+        };
+        let mut s = hello();
+        s.python_wheels = vec![wheel("py3-none-any")];
+        let nix = render(&s).unwrap().default_nix;
+        assert!(
+            !nix.contains("fits =") && !nix.contains("dontStrip"),
+            "{nix}"
+        );
+
+        s.python_wheels = vec![
+            wheel("cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64"),
+            wheel("cp39-abi3-manylinux_2_28_aarch64"),
+            wheel("py3-none-manylinux_2_17_x86_64"),
+        ];
+        let nix = render(&s).unwrap().default_nix;
+        for fits in [
+            r#"fits = pkgs.stdenv.hostPlatform.isx86_64 && pkgs.python3.pythonVersion == "3.13";"#,
+            r#"fits = pkgs.stdenv.hostPlatform.isAarch64 && pkgs.lib.versionAtLeast pkgs.python3.pythonVersion "3.9";"#,
+            "fits = pkgs.stdenv.hostPlatform.isx86_64;",
+            "dontStrip = true;",
+        ] {
+            assert!(nix.contains(fits), "{nix}");
+        }
     }
 
     #[test]

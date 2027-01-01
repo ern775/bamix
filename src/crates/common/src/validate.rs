@@ -13,7 +13,7 @@ pub const MAX_URL_LEN: usize = 2048;
 pub const MAX_NAME_LEN: usize = 100;
 pub const MAX_ENV_VARS: usize = 64;
 pub const MAX_ENV_VALUE_BYTES: usize = 4096;
-pub const MAX_WHEELS: usize = 512;
+pub const MAX_WHEELS: usize = 2048;
 
 pub(crate) fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
@@ -119,6 +119,9 @@ fn check_wheels(wheels: &[Wheel]) -> Result<()> {
             || !name.chars().all(|c| is_ident_char(c) || c == '+')
         {
             bail!("invalid wheel file name: {name:?}");
+        }
+        if w.target().is_none() {
+            bail!("wheel is not for CPython on x86_64 or aarch64 Linux: {name}");
         }
         if w.sha256.len() != 64 || !w.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("wheel sha256 must be 64 hex digits: {name}");
@@ -362,6 +365,10 @@ mod tests {
             wheel("https://example.com/a%20b.whl", "a".repeat(64)),
             wheel("https://example.com/.whl", "a".repeat(64)),
             wheel(url, "a".repeat(63)),
+            wheel(
+                "https://example.com/a-1.0-cp312-cp312-win_amd64.whl",
+                "a".repeat(64),
+            ),
         ] {
             s.python_wheels = vec![bad.clone()];
             assert!(s.validate().is_err(), "accepted {bad:?}");
