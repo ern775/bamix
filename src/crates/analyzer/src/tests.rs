@@ -604,6 +604,21 @@ fn node_production_build_script_is_preferred() {
 }
 
 #[test]
+fn node_angular_builds_without_progress() {
+    let package = r#"{"bin":"a.js","devDependencies":{"@angular/cli":"21"},"scripts":{"build:prod":"ng build"}}"#;
+    let a = analyze(&[("package.json", package), ("package-lock.json", "{}")]).unwrap();
+    assert!(
+        a.plan
+            .build
+            .contains("npm run build:prod -- --progress=false\n")
+    );
+
+    let package = r#"{"bin":"a.js","scripts":{"build":"tsc"}}"#;
+    let a = analyze(&[("package.json", package)]).unwrap();
+    assert!(!a.plan.build.contains("--progress"));
+}
+
+#[test]
 fn node_requirements_do_not_need_a_program() {
     let needs = crate::node::requirements(r#"{"dependencies":{"b":"1"}}"#).unwrap();
     assert!(needs.vendor && !needs.program);

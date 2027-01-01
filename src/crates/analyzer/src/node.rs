@@ -31,6 +31,8 @@ pub struct Requirements {
     pub dev_dependencies: Vec<String>,
     /// The script that builds the project: `build:prod`, else `build`.
     pub script: Option<&'static str>,
+    /// Whether the project is built with the Angular CLI.
+    pub angular: bool,
     /// Whether packages have to be fetched.
     pub vendor: bool,
     /// Whether `package.json` names a program to install.
@@ -51,6 +53,8 @@ pub fn requirements(package_json: &str) -> Result<Requirements> {
         .get("electron")
         .or_else(|| p.dependencies.get("electron"))
         .map(electron_attribute);
+    let angular = p.dev_dependencies.contains_key("@angular/cli")
+        || p.dependencies.contains_key("@angular/cli");
     let script = ["build:prod", "build"]
         .into_iter()
         .find(|s| p.scripts.contains_key(*s));
@@ -67,6 +71,7 @@ pub fn requirements(package_json: &str) -> Result<Requirements> {
         dependencies: p.dependencies.into_keys().collect(),
         dev_dependencies,
         script,
+        angular,
         vendor,
         program,
         electron,

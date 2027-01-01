@@ -431,9 +431,16 @@ impl Provider for Node {
         } else {
             ("", "", "")
         };
+        // Nix gives the builder a terminal without a size, on which Angular's progress
+        // output never finishes.
+        let quiet = if needs.angular {
+            " -- --progress=false"
+        } else {
+            ""
+        };
         let run = needs
             .script
-            .map(|script| format!("npm run {script}\n"))
+            .map(|script| format!("npm run {script}{quiet}\n"))
             .unwrap_or_default();
         let mut native_build_inputs = vec!["nodejs".to_string()];
         let (pack, install) = match needs.electron.filter(|_| !needs.program) {
