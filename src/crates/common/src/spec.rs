@@ -33,6 +33,23 @@ pub enum Source {
     },
 }
 
+/// A wheel from a package index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wheel {
+    pub url: String,
+    /// Hex, as lock files record it.
+    pub sha256: String,
+}
+
+impl Wheel {
+    /// The last segment of the url, which pip reads the version and platform from.
+    pub fn file_name(&self) -> String {
+        let last = self.url.rsplit('/').next().unwrap_or_default();
+        last.replace("%2B", "+").replace("%2b", "+")
+    }
+}
+
 /// The project's own Nix file, built instead of a derivation made by bamix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -72,6 +89,9 @@ pub struct JobSpec {
     /// Hash of the vendored Go modules, which the build finds in `$goModules`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_vendor_hash: Option<String>,
+    /// Python dependencies, which the build finds in `$pythonWheels`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub python_wheels: Vec<Wheel>,
     /// Extra environment variables exported before every phase script.
     #[serde(default)]
     pub env: BTreeMap<String, String>,

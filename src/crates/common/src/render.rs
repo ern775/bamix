@@ -260,6 +260,25 @@ pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
             )
         });
 
+    let wheels: String = spec
+        .python_wheels
+        .iter()
+        .map(|w| {
+            let name = nix_string(&w.file_name());
+            format!(
+                "    {{\n      name = {name};\n      path = pkgs.fetchurl {{\n        \
+                 name = {name};\n        url = {};\n        sha256 = {};\n      }};\n    }}\n",
+                nix_string(&w.url),
+                nix_string(&w.sha256)
+            )
+        })
+        .collect();
+    let python_wheels = if wheels.is_empty() {
+        wheels
+    } else {
+        format!("  pythonWheels = pkgs.linkFarm \"python-wheels\" [\n{wheels}  ];\n")
+    };
+
     let default_nix = format!(
         r#"let
   pkgs = import (builtins.fetchTarball {{
@@ -271,7 +290,7 @@ in
 pkgs.stdenv.mkDerivation {{
   name = {name};
   inherit src;
-{cargo_deps}{go_modules}  nativeBuildInputs = [ {native} ];
+{cargo_deps}{go_modules}{python_wheels}  nativeBuildInputs = [ {native} ];
   buildInputs = [ {build} ];
   PREFIX = placeholder "out";
 {phases}}}
@@ -397,6 +416,20 @@ mod tests {
 
         s.go_vendor_hash = Some("\"; evil".into());
         assert!(render(&s).is_err());
+    }
+
+    #[test]
+    fn python_wheels_are_fetched_into_one_directory() {
+        let mut s = hello();
+        assert!(!render(&s).unwrap().default_nix.contains("pythonWheels"));
+        assert!(!s.to_yaml().unwrap().contains("python_wheels"));
+        s.python_wheels = vec![crate::Wheel {
+            url: "https://example.com/a-1.0-py3-none-any.whl".into(),
+            sha256: "a".repeat(64),
+        }];
+        let nix = render(&s).unwrap().default_nix;
+        assert!(nix.contains("pythonWheels = pkgs.linkFarm"), "{nix}");
+        assert!(nix.contains(r#"name = "a-1.0-py3-none-any.whl";"#), "{nix}");
     }
 
     fn project(kind: ProjectNix) -> JobSpec {

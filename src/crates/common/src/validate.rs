@@ -1,9 +1,11 @@
 //! Validation of untrusted `JobSpec`s. Everything that ends up in generated Nix or shell
 //! must pass through here or through the escapers in `render`.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Result, bail};
 
-use crate::spec::{JobSpec, ProjectNix, SCHEMA_VERSION, Source};
+use crate::spec::{JobSpec, ProjectNix, SCHEMA_VERSION, Source, Wheel};
 
 pub const MAX_PACKAGES: usize = 64;
 pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
@@ -11,6 +13,7 @@ pub const MAX_URL_LEN: usize = 2048;
 pub const MAX_NAME_LEN: usize = 100;
 pub const MAX_ENV_VARS: usize = 64;
 pub const MAX_ENV_VALUE_BYTES: usize = 4096;
+pub const MAX_WHEELS: usize = 512;
 
 pub(crate) fn is_ident_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
@@ -97,6 +100,32 @@ pub(crate) fn check_env_name(k: &str) -> Result<()> {
         || k.starts_with("LD_");
     if reserved {
         bail!("env var name is reserved: {k:?}");
+    }
+    Ok(())
+}
+
+fn check_wheels(wheels: &[Wheel]) -> Result<()> {
+    if wheels.len() > MAX_WHEELS {
+        bail!("too many wheels ({} > {MAX_WHEELS})", wheels.len());
+    }
+    let mut names = BTreeSet::new();
+    for w in wheels {
+        check_https_url(&w.url)?;
+        // it becomes a store path name
+        let name = w.file_name();
+        if !name.ends_with(".whl")
+            || name.len() > 200
+            || name.starts_with(['-', '.'])
+            || !name.chars().all(|c| is_ident_char(c) || c == '+')
+        {
+            bail!("invalid wheel file name: {name:?}");
+        }
+        if w.sha256.len() != 64 || !w.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("wheel sha256 must be 64 hex digits: {name}");
+        }
+        if !names.insert(name) {
+            bail!("wheel listed twice: {}", w.file_name());
+        }
     }
     Ok(())
 }
@@ -190,6 +219,8 @@ impl JobSpec {
             bail!("invalid go_vendor_hash: {hash:?}");
         }
 
+        check_wheels(&self.python_wheels)?;
+
         let n_pkgs = self.native_build_inputs.len() + self.build_inputs.len();
         if n_pkgs > MAX_PACKAGES {
             bail!("too many packages ({n_pkgs} > {MAX_PACKAGES})");
@@ -234,6 +265,7 @@ impl JobSpec {
             || !self.build_inputs.is_empty()
             || self.cargo_vendor
             || self.go_vendor_hash.is_some()
+            || !self.python_wheels.is_empty()
             || !self.env.is_empty()
             || [&self.configure, &self.build, &self.check, &self.install]
                 .iter()
@@ -308,6 +340,33 @@ mod tests {
         if let Source::Git { rev, .. } = &mut s.src {
             *rev = "HEAD".into();
         }
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn wheels_need_a_plain_file_name_and_a_hex_hash() {
+        let wheel = |url: &str, sha256: String| Wheel {
+            url: url.into(),
+            sha256,
+        };
+        let url = "https://example.com/a-1.0%2Bx-py3-none-any.whl";
+        let good = wheel(url, "a".repeat(64));
+        assert_eq!(good.file_name(), "a-1.0+x-py3-none-any.whl");
+        let mut s = hello();
+        s.python_wheels = vec![good.clone()];
+        s.validate().unwrap();
+
+        for bad in [
+            wheel("http://example.com/a.whl", "a".repeat(64)),
+            wheel("https://example.com/a.tar.gz", "a".repeat(64)),
+            wheel("https://example.com/a%20b.whl", "a".repeat(64)),
+            wheel("https://example.com/.whl", "a".repeat(64)),
+            wheel(url, "a".repeat(63)),
+        ] {
+            s.python_wheels = vec![bad.clone()];
+            assert!(s.validate().is_err(), "accepted {bad:?}");
+        }
+        s.python_wheels = vec![good.clone(), good];
         assert!(s.validate().is_err());
     }
 
