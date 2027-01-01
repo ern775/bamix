@@ -3,6 +3,7 @@
 mod render;
 mod result;
 mod spec;
+mod term;
 mod validate;
 
 pub use render::{RenderedJob, render};
@@ -11,6 +12,7 @@ pub use spec::{
     Arch, JobSpec, NixpkgsPin, NodePackage, ProjectNix, PythonTag, SCHEMA_VERSION, Source, Target,
     Wheel,
 };
+pub use term::printable;
 pub use validate::{check_https_url, is_git_rev};
 
 #[cfg(test)]
