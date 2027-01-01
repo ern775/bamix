@@ -386,31 +386,67 @@ impl Provider for Node {
     }
 
     fn plan(&self, f: &RepoFiles) -> Result<Planned> {
-        f.read_override("package.json")?
+        let needs = f
+            .read_override("package.json")?
             .context("package.json cannot be read")
-            .and_then(|text| node::check(&text))
+            .and_then(|text| node::requirements(&text))
+            .and_then(|needs| {
+                if needs.vendor && !f.has("package-lock.json") {
+                    bail!("it has dependencies but no package-lock.json; commit one");
+                }
+                Ok(needs)
+            })
             .map_err(|e| {
                 anyhow!(
                     "detected a node project that cannot be built: {e:#}. Commit a \
                      `bamix.yaml` with your own build/install steps, or pass --build and --install"
                 )
             })?;
+        // The lock file's layout is recreated by unpacking. `package.json` loses its
+        // dependencies while packing, or `npm install` would try to fetch them.
+        let (unpack, strip, restore) = if needs.vendor {
+            (
+                "rm -rf node_modules npm-shrinkwrap.json\n\
+                 mkdir node_modules\n\
+                 if [ -n \"${nodePackages:-}\" ]; then\n  \
+                 (cd \"$nodePackages\" && find . -name '*.tgz' | LC_ALL=C sort) | while read -r f; do\n    \
+                 mkdir -p \"${f%.tgz}\"\n    \
+                 tar -xzf \"$nodePackages/$f\" -C \"${f%.tgz}\" --strip-components=1\n  \
+                 done\n  \
+                 chmod -R u+rwX node_modules\n\
+                 fi\n",
+                "cp package.json \"$TMPDIR/bamix-package.json\"\n\
+                 npm pkg delete dependencies optionalDependencies peerDependencies \
+                 devDependencies bundleDependencies bundledDependencies\n",
+                "pkg=\"$PREFIX/lib/node_modules/$(node -p 'require(\"./package.json\").name')\"\n\
+                 cp \"$TMPDIR/bamix-package.json\" \"$pkg/package.json\"\n\
+                 cp -R node_modules \"$pkg/\"\n",
+            )
+        } else {
+            ("", "", "")
+        };
         Ok(Planned {
             plan: BuildPlan {
                 native_build_inputs: vec!["nodejs".into()],
-                build: "export npm_config_cache=\"$TMPDIR/npm-cache\" npm_config_offline=true \
-                        npm_config_update_notifier=false\n\
-                        patchShebangs --build .\n\
-                        npm run build --if-present\n\
-                        mkdir \"$TMPDIR/bamix-dist\"\n\
-                        npm pack --ignore-scripts --pack-destination \"$TMPDIR/bamix-dist\"\n"
-                    .into(),
+                node_vendor: needs.vendor,
+                build: format!(
+                    "export npm_config_cache=\"$TMPDIR/npm-cache\" npm_config_offline=true \
+                     npm_config_update_notifier=false\n\
+                     {unpack}\
+                     patchShebangs --build .\n\
+                     npm run build --if-present\n\
+                     {strip}\
+                     mkdir \"$TMPDIR/bamix-dist\"\n\
+                     npm pack --ignore-scripts --pack-destination \"$TMPDIR/bamix-dist\"\n"
+                ),
                 // npm skips a `bin` entry whose file is missing, hence the check
-                install: "npm install --global --ignore-scripts --no-audit --no-fund \
-                          --prefix=\"$PREFIX\" \"$TMPDIR\"/bamix-dist/*.tgz\n\
-                          if [ -z \"$(ls -A \"$PREFIX/bin\" 2>/dev/null)\" ]; then echo 'no program was installed' >&2; exit 1; fi\n\
-                          patchShebangs --build \"$PREFIX/lib/node_modules\"\n"
-                    .into(),
+                install: format!(
+                    "npm install --global --ignore-scripts --no-audit --no-fund \
+                     --prefix=\"$PREFIX\" \"$TMPDIR\"/bamix-dist/*.tgz\n\
+                     if [ -z \"$(ls -A \"$PREFIX/bin\" 2>/dev/null)\" ]; then echo 'no program was installed' >&2; exit 1; fi\n\
+                     {restore}\
+                     patchShebangs --build \"$PREFIX/lib/node_modules\"\n"
+                ),
                 ..BuildPlan::default()
             },
             notes: vec![],

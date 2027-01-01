@@ -8,6 +8,7 @@ mod files;
 mod go;
 mod hints;
 mod node;
+mod npm;
 mod plan;
 mod providers;
 mod python;
@@ -18,7 +19,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use common::{JobSpec, NixpkgsPin, ProjectNix, SCHEMA_VERSION, Source, Wheel, check_https_url};
+use common::{
+    JobSpec, NixpkgsPin, NodePackage, ProjectNix, SCHEMA_VERSION, Source, Wheel, check_https_url,
+};
 
 pub use files::RepoFiles;
 pub use plan::{Analysis, BuildPlan, DepHint};
@@ -128,6 +131,7 @@ pub struct Fetched {
     pub analysis: std::result::Result<Analysis, String>,
     pub cargo_git_hashes: BTreeMap<String, String>,
     pub python_wheels: Vec<Wheel>,
+    pub node_packages: Vec<NodePackage>,
     pub notes: Vec<String>,
 }
 
@@ -149,6 +153,7 @@ pub fn fetch_and_analyze(
     }
     let mut cargo_git_hashes = BTreeMap::new();
     let mut python_wheels = Vec::new();
+    let mut node_packages = Vec::new();
     let analysis = analyze_dir(tmp.path())
         .and_then(|a| {
             if a.plan.cargo_vendor {
@@ -170,6 +175,29 @@ pub fn fetch_and_analyze(
                 }
                 python_wheels = locked.wheels;
             }
+            if a.plan.node_vendor {
+                let files = RepoFiles::new(tmp.path());
+                let package = files
+                    .read_override("package.json")?
+                    .context("node_vendor needs a package.json in the repository")?;
+                let lock = files
+                    .read_lock("package-lock.json")?
+                    .context("node_vendor needs a package-lock.json in the repository")?;
+                let locked = npm::packages(&lock, &node::requirements(&package)?.dependencies)?;
+                if !locked.skipped.is_empty() {
+                    notes.push(format!(
+                        "left out optional packages for specific platforms: {}",
+                        locked.skipped.join(", ")
+                    ));
+                }
+                if !locked.install_scripts.is_empty() {
+                    notes.push(format!(
+                        "install scripts do not run for: {}",
+                        locked.install_scripts.join(", ")
+                    ));
+                }
+                node_packages = locked.packages;
+            }
             Ok(a)
         })
         .map_err(|e| format!("{e:#}"));
@@ -181,6 +209,7 @@ pub fn fetch_and_analyze(
         analysis,
         cargo_git_hashes,
         python_wheels,
+        node_packages,
         notes,
     })
 }
@@ -283,7 +312,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         cargo_git_hashes: fetched.cargo_git_hashes.clone(),
         go_vendor_hash: plan.go_vendor.then(|| go::UNKNOWN_HASH.into()),
         python_wheels: fetched.python_wheels.clone(),
-        node_packages: Vec::new(),
+        node_packages: fetched.node_packages.clone(),
         env: plan.env,
         configure: plan.configure,
         build: plan.build,

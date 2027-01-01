@@ -24,17 +24,18 @@ struct Package {
     workspaces: Option<Value>,
 }
 
-/// Refuses what cannot be built without fetching packages.
-pub fn check(package_json: &str) -> Result<()> {
+pub struct Requirements {
+    /// The names in `dependencies`.
+    pub dependencies: Vec<String>,
+    /// Whether packages have to be fetched.
+    pub vendor: bool,
+}
+
+/// Refuses what cannot be built yet.
+pub fn requirements(package_json: &str) -> Result<Requirements> {
     let p: Package = serde_json::from_str(package_json).context("package.json is invalid")?;
     if p.workspaces.is_some() {
         bail!("it uses workspaces, which are not supported yet");
-    }
-    if !(p.dependencies.is_empty()
-        && p.optional_dependencies.is_empty()
-        && p.peer_dependencies.is_empty())
-    {
-        bail!("it has dependencies, which are not supported yet");
     }
     if p.scripts.contains_key("build") && !p.dev_dependencies.is_empty() {
         bail!("its build script needs devDependencies, which are not supported yet");
@@ -42,5 +43,11 @@ pub fn check(package_json: &str) -> Result<()> {
     if p.bin.is_none() && !p.directories.is_some_and(|d| d.contains_key("bin")) {
         bail!("package.json names no program (`bin`)");
     }
-    Ok(())
+    let vendor = !(p.dependencies.is_empty()
+        && p.optional_dependencies.is_empty()
+        && p.peer_dependencies.is_empty());
+    Ok(Requirements {
+        dependencies: p.dependencies.into_keys().collect(),
+        vendor,
+    })
 }

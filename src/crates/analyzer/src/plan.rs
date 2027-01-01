@@ -14,6 +14,7 @@ pub struct BuildPlan {
     pub cargo_vendor: bool,
     pub go_vendor: bool,
     pub python_vendor: bool,
+    pub node_vendor: bool,
     pub configure: String,
     pub build: String,
     pub check: String,
