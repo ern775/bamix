@@ -9,6 +9,7 @@ mod go;
 mod hints;
 mod plan;
 mod providers;
+mod python;
 pub mod source;
 
 use std::collections::BTreeMap;

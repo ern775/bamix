@@ -2,10 +2,11 @@
 //! matches, produces a `BuildPlan`. Scripts run inside Nix's stdenv phases, where
 //! `$PREFIX` is the output path and `patchShebangs` is available.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::files::RepoFiles;
 use crate::plan::BuildPlan;
+use crate::python;
 
 const JOBS: &str = "-j\"${NIX_BUILD_CORES:-1}\"";
 
@@ -37,11 +38,7 @@ pub fn all() -> Vec<Box<dyn Provider>> {
             markers: &["package.json"],
             why: "npm dependencies need a fixed-output fetch (not implemented yet)",
         }),
-        Box::new(Unsupported {
-            name: "python",
-            markers: &["pyproject.toml", "setup.py"],
-            why: "Python builds need dependency resolution (not implemented yet)",
-        }),
+        Box::new(Python),
         Box::new(Makefile),
     ]
 }
@@ -308,6 +305,54 @@ impl Provider for Go {
                      -o bamix-build/ ./...\n"
                 ),
                 install: "mkdir -p \"$PREFIX/bin\"\ncp bamix-build/* \"$PREFIX/bin/\"\n".into(),
+                ..BuildPlan::default()
+            },
+            notes: vec![],
+            hint_files: vec![],
+        })
+    }
+}
+
+struct Python;
+
+impl Provider for Python {
+    fn name(&self) -> &'static str {
+        "python"
+    }
+
+    fn detect(&self, f: &RepoFiles) -> bool {
+        f.has("pyproject.toml") || f.has("setup.py")
+    }
+
+    fn plan(&self, f: &RepoFiles) -> Result<Planned> {
+        let backends = f
+            .read_override("pyproject.toml")?
+            .context("there is no pyproject.toml")
+            .and_then(|text| python::backends(&text))
+            .map_err(|e| {
+                anyhow!(
+                    "detected a python project that cannot be built: {e:#}. Commit a \
+                     `bamix.yaml` with your own build/install steps, or pass --build and --install"
+                )
+            })?;
+        let mut native_build_inputs: Vec<String> =
+            ["python3", "python3Packages.pip", "makeWrapper"]
+                .map(String::from)
+                .to_vec();
+        native_build_inputs.extend(backends);
+        Ok(Planned {
+            plan: BuildPlan {
+                native_build_inputs,
+                build: "python3 -m pip wheel --no-deps --no-build-isolation --no-index \
+                        --no-cache-dir -w bamix-dist .\n"
+                    .into(),
+                // the programs have to find the modules installed next to them
+                install: "python3 -m pip install --no-deps --no-index --no-cache-dir \
+                          --prefix=\"$PREFIX\" bamix-dist/*.whl\n\
+                          if [ -z \"$(ls -A \"$PREFIX/bin\" 2>/dev/null)\" ]; then echo 'no program was installed' >&2; exit 1; fi\n\
+                          site=\"$PREFIX/$(python3 -c 'import sysconfig; print(sysconfig.get_path(\"purelib\", vars={\"base\": \"\"}).lstrip(\"/\"))')\"\n\
+                          for program in \"$PREFIX\"/bin/*; do wrapProgram \"$program\" --prefix PYTHONPATH : \"$site\"; done\n"
+                    .into(),
                 ..BuildPlan::default()
             },
             notes: vec![],

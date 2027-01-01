@@ -366,6 +366,45 @@ fn go_plan_vendors_only_what_has_to_be_fetched() {
 }
 
 #[test]
+fn python_plan_takes_the_build_backend_from_pyproject() {
+    let toml = "[build-system]\nrequires = [\"Flit_Core >=3.2,<4\"]\n[project]\nname = \"a\"\n";
+    let a = analyze(&[("pyproject.toml", toml), ("Makefile", "all:\n")]).unwrap();
+    assert_eq!(a.provider, "python");
+    assert!(
+        a.plan
+            .native_build_inputs
+            .contains(&"python3Packages.flit-core".to_string())
+    );
+    build_spec(&fetched(Ok(a)), &SpecOptions::default()).unwrap();
+
+    let a = analyze(&[("pyproject.toml", "[project]\nname = \"a\"\n")]).unwrap();
+    assert!(
+        a.plan
+            .native_build_inputs
+            .contains(&"python3Packages.setuptools".to_string())
+    );
+}
+
+#[test]
+fn python_projects_that_need_more_are_refused() {
+    for (toml, why) in [
+        ("[tool.poetry]\n", "no [project] table"),
+        ("[project]\ndependencies = [\"click\"]\n", "dependencies"),
+        ("[project]\ndynamic = [\"dependencies\"]\n", "dependencies"),
+        (
+            "[build-system]\nrequires = [\"setuptools-scm\"]\n[project]\n",
+            "setuptools-scm",
+        ),
+    ] {
+        let err = analyze(&[("pyproject.toml", toml)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{err}");
+    }
+    assert!(analyze(&[("setup.py", "")]).is_err());
+}
+
+#[test]
 fn cargo_needs_a_lock_file() {
     let missing = analyze(&[("Cargo.toml", "")]).unwrap_err();
     assert!(missing.to_string().contains("without a Cargo.lock"));
