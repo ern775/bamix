@@ -132,6 +132,7 @@ pub struct Fetched {
     pub cargo_git_hashes: BTreeMap<String, String>,
     pub python_wheels: Vec<Wheel>,
     pub node_packages: Vec<NodePackage>,
+    pub node_dev_packages: Vec<NodePackage>,
     pub notes: Vec<String>,
 }
 
@@ -154,6 +155,7 @@ pub fn fetch_and_analyze(
     let mut cargo_git_hashes = BTreeMap::new();
     let mut python_wheels = Vec::new();
     let mut node_packages = Vec::new();
+    let mut node_dev_packages = Vec::new();
     let analysis = analyze_dir(tmp.path())
         .and_then(|a| {
             if a.plan.cargo_vendor {
@@ -183,7 +185,8 @@ pub fn fetch_and_analyze(
                 let lock = files
                     .read_lock("package-lock.json")?
                     .context("node_vendor needs a package-lock.json in the repository")?;
-                let locked = npm::packages(&lock, &node::requirements(&package)?.dependencies)?;
+                let needs = node::requirements(&package)?;
+                let locked = npm::packages(&lock, &needs.dependencies, &needs.dev_dependencies)?;
                 if !locked.skipped.is_empty() {
                     notes.push(format!(
                         "left out optional packages for specific platforms: {}",
@@ -197,6 +200,7 @@ pub fn fetch_and_analyze(
                     ));
                 }
                 node_packages = locked.packages;
+                node_dev_packages = locked.dev_packages;
             }
             Ok(a)
         })
@@ -210,6 +214,7 @@ pub fn fetch_and_analyze(
         cargo_git_hashes,
         python_wheels,
         node_packages,
+        node_dev_packages,
         notes,
     })
 }
@@ -313,7 +318,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         go_vendor_hash: plan.go_vendor.then(|| go::UNKNOWN_HASH.into()),
         python_wheels: fetched.python_wheels.clone(),
         node_packages: fetched.node_packages.clone(),
-        node_dev_packages: vec![],
+        node_dev_packages: fetched.node_dev_packages.clone(),
         env: plan.env,
         configure: plan.configure,
         build: plan.build,

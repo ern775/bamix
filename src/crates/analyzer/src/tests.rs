@@ -230,6 +230,7 @@ fn fetched(analysis: std::result::Result<Analysis, String>) -> Fetched {
         cargo_git_hashes: BTreeMap::new(),
         python_wheels: vec![],
         node_packages: vec![],
+        node_dev_packages: vec![],
         notes: vec![],
     }
 }
@@ -526,6 +527,7 @@ fn project_nix_spec_is_replaced_only_by_both_steps() {
         cargo_git_hashes: Default::default(),
         python_wheels: vec![],
         node_packages: vec![],
+        node_dev_packages: vec![],
         notes: vec![],
     };
     let spec = build_spec(&fetched, &SpecOptions::default()).unwrap();
@@ -556,7 +558,7 @@ fn node_plan_needs_a_program_and_no_packages() {
         ),
         (
             r#"{"bin":"a.js","devDependencies":{"b":"1"},"scripts":{"build":"b"}}"#,
-            "devDependencies",
+            "package-lock.json",
         ),
         (r#"{"bin":"a.js","workspaces":["p/*"]}"#, "workspaces"),
         (r#"{"name":"a"}"#, "no program"),
@@ -573,10 +575,15 @@ fn node_dependencies_are_vendored_from_the_lock_file() {
     let package = r#"{"bin":"a.js","dependencies":{"b":"1"}}"#;
     let a = analyze(&[("package.json", package), ("package-lock.json", "{}")]).unwrap();
     assert!(a.plan.node_vendor);
-    assert!(a.plan.build.contains("$nodePackages"));
+    assert!(a.plan.build.contains("${nodePackages:-}"));
     assert!(a.plan.install.contains("cp -R node_modules"));
 
     let a = analyze(&[("package.json", r#"{"bin":"a.js"}"#)]).unwrap();
     assert!(!a.plan.node_vendor);
     assert!(!a.plan.build.contains("nodePackages"));
+
+    let package = r#"{"bin":"a.js","devDependencies":{"b":"1"},"scripts":{"build":"b"}}"#;
+    let a = analyze(&[("package.json", package), ("package-lock.json", "{}")]).unwrap();
+    assert!(a.plan.node_vendor);
+    assert!(a.plan.build.contains("${nodeDevPackages:-}"));
 }

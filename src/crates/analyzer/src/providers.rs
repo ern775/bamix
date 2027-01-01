@@ -408,14 +408,20 @@ impl Provider for Node {
             (
                 "rm -rf node_modules npm-shrinkwrap.json\n\
                  mkdir node_modules\n\
-                 if [ -n \"${nodePackages:-}\" ]; then\n  \
-                 (cd \"$nodePackages\" && find . -name '*.tgz' | LC_ALL=C sort) | while read -r f; do\n    \
+                 for packages in \"${nodePackages:-}\" \"${nodeDevPackages:-}\"; do\n  \
+                 [ -n \"$packages\" ] || continue\n  \
+                 (cd \"$packages\" && find . -name '*.tgz' | LC_ALL=C sort) | while read -r f; do\n    \
                  mkdir -p \"${f%.tgz}\"\n    \
-                 tar -xzf \"$nodePackages/$f\" -C \"${f%.tgz}\" --strip-components=1\n  \
-                 done\n  \
+                 tar -xzf \"$packages/$f\" -C \"${f%.tgz}\" --strip-components=1\n  \
+                 done\n\
+                 done\n\
                  chmod -R u+rwX node_modules\n\
-                 fi\n",
-                "cp package.json \"$TMPDIR/bamix-package.json\"\n\
+                 npm rebuild --ignore-scripts --no-audit --no-fund\n",
+                "if [ -n \"${nodeDevPackages:-}\" ]; then\n  \
+                 (cd \"$nodeDevPackages\" && find . -name '*.tgz') | while read -r f; do rm -rf \"${f%.tgz}\"; done\n\
+                 fi\n\
+                 find node_modules -name .bin -prune -exec rm -rf {} +\n\
+                 cp package.json \"$TMPDIR/bamix-package.json\"\n\
                  npm pkg delete dependencies optionalDependencies peerDependencies \
                  devDependencies bundleDependencies bundledDependencies\n",
                 "pkg=\"$PREFIX/lib/node_modules/$(node -p 'require(\"./package.json\").name')\"\n\

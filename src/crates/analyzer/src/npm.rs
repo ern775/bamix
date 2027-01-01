@@ -1,4 +1,4 @@
-//! The packages a project's `package-lock.json` installs without its `devDependencies`.
+//! The packages a project's `package-lock.json` installs.
 
 use std::collections::BTreeMap;
 
@@ -37,13 +37,19 @@ struct Entry {
 #[derive(Debug)]
 pub(crate) struct Locked {
     pub packages: Vec<NodePackage>,
+    pub dev_packages: Vec<NodePackage>,
     /// Optional packages limited to some platforms.
     pub skipped: Vec<String>,
     pub install_scripts: Vec<String>,
 }
 
 /// `dependencies` are the names `package.json` requires, to notice a lock that is out of date.
-pub(crate) fn packages(lock: &str, dependencies: &[String]) -> Result<Locked> {
+/// The lock's dev packages are collected only if `dev_dependencies` is not empty.
+pub(crate) fn packages(
+    lock: &str,
+    dependencies: &[String],
+    dev_dependencies: &[String],
+) -> Result<Locked> {
     let lock: Lock = serde_json::from_str(lock).context("package-lock.json is invalid")?;
     if !matches!(lock.lockfile_version, 2 | 3) {
         bail!(
@@ -51,7 +57,7 @@ pub(crate) fn packages(lock: &str, dependencies: &[String]) -> Result<Locked> {
             lock.lockfile_version
         );
     }
-    for name in dependencies {
+    for name in dependencies.iter().chain(dev_dependencies) {
         if !lock.packages.contains_key(&format!("node_modules/{name}")) {
             bail!("package-lock.json is out of date: {name} is not in it");
         }
@@ -59,11 +65,15 @@ pub(crate) fn packages(lock: &str, dependencies: &[String]) -> Result<Locked> {
 
     let mut locked = Locked {
         packages: Vec::new(),
+        dev_packages: Vec::new(),
         skipped: Vec::new(),
         install_scripts: Vec::new(),
     };
     for (path, entry) in lock.packages {
-        if !path.starts_with("node_modules/") || entry.dev || entry.in_bundle {
+        if !path.starts_with("node_modules/")
+            || (entry.dev && dev_dependencies.is_empty())
+            || entry.in_bundle
+        {
             continue;
         }
         if entry.link {
@@ -86,7 +96,12 @@ pub(crate) fn packages(lock: &str, dependencies: &[String]) -> Result<Locked> {
         if entry.has_install_script {
             locked.install_scripts.push(path.clone());
         }
-        locked.packages.push(NodePackage {
+        let list = if entry.dev {
+            &mut locked.dev_packages
+        } else {
+            &mut locked.packages
+        };
+        list.push(NodePackage {
             path,
             url,
             integrity,
@@ -110,18 +125,33 @@ mod tests {
             },
             "node_modules/a/node_modules/b": { "inBundle": true },
             "node_modules/mac": { "optional": true, "os": ["darwin"] },
-            "node_modules/tool": { "dev": true }
+            "node_modules/tool": {
+                "dev": true,
+                "resolved": "https://example.com/tool.tgz",
+                "integrity": "sha512-t"
+            }
         }
     }"#;
 
     #[test]
     fn collects_the_packages_needed_at_run_time() {
-        let locked = packages(LOCK, &["a".into()]).unwrap();
+        let locked = packages(LOCK, &["a".into()], &[]).unwrap();
         assert_eq!(locked.packages.len(), 1);
         assert_eq!(locked.packages[0].path, "node_modules/a");
         assert_eq!(locked.packages[0].integrity, "sha512-a");
         assert_eq!(locked.skipped, ["node_modules/mac"]);
         assert_eq!(locked.install_scripts, ["node_modules/a"]);
+        assert!(locked.dev_packages.is_empty());
+    }
+
+    #[test]
+    fn dev_packages_are_kept_apart() {
+        let locked = packages(LOCK, &["a".into()], &["tool".into()]).unwrap();
+        assert_eq!(locked.packages.len(), 1);
+        assert_eq!(locked.dev_packages.len(), 1);
+        assert_eq!(locked.dev_packages[0].path, "node_modules/tool");
+        let err = packages(LOCK, &[], &["new".into()]).unwrap_err();
+        assert!(err.to_string().contains("out of date"), "{err}");
     }
 
     #[test]
@@ -136,10 +166,10 @@ mod tests {
                 "local directory",
             ),
         ] {
-            let err = packages(&LOCK.replace(from, to), &[]).unwrap_err();
+            let err = packages(&LOCK.replace(from, to), &[], &[]).unwrap_err();
             assert!(err.to_string().contains(why), "{err}");
         }
-        let err = packages(LOCK, &["new".into()]).unwrap_err();
+        let err = packages(LOCK, &["new".into()], &[]).unwrap_err();
         assert!(err.to_string().contains("out of date"), "{err}");
     }
 }

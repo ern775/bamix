@@ -27,6 +27,8 @@ struct Package {
 pub struct Requirements {
     /// The names in `dependencies`.
     pub dependencies: Vec<String>,
+    /// The names in `devDependencies`, if a build script needs them.
+    pub dev_dependencies: Vec<String>,
     /// Whether packages have to be fetched.
     pub vendor: bool,
 }
@@ -37,17 +39,21 @@ pub fn requirements(package_json: &str) -> Result<Requirements> {
     if p.workspaces.is_some() {
         bail!("it uses workspaces, which are not supported yet");
     }
-    if p.scripts.contains_key("build") && !p.dev_dependencies.is_empty() {
-        bail!("its build script needs devDependencies, which are not supported yet");
-    }
     if p.bin.is_none() && !p.directories.is_some_and(|d| d.contains_key("bin")) {
         bail!("package.json names no program (`bin`)");
     }
+    let dev_dependencies: Vec<String> = if p.scripts.contains_key("build") {
+        p.dev_dependencies.into_keys().collect()
+    } else {
+        Vec::new()
+    };
     let vendor = !(p.dependencies.is_empty()
         && p.optional_dependencies.is_empty()
-        && p.peer_dependencies.is_empty());
+        && p.peer_dependencies.is_empty()
+        && dev_dependencies.is_empty());
     Ok(Requirements {
         dependencies: p.dependencies.into_keys().collect(),
+        dev_dependencies,
         vendor,
     })
 }
