@@ -576,6 +576,7 @@ fn node_dependencies_are_vendored_from_the_lock_file() {
     let a = analyze(&[("package.json", package), ("package-lock.json", "{}")]).unwrap();
     assert!(a.plan.node_vendor);
     assert!(a.plan.build.contains("${nodePackages:-}"));
+    assert!(a.plan.build.contains("--delay-directory-restore"));
     assert!(a.plan.install.contains("cp -R node_modules"));
 
     let a = analyze(&[("package.json", r#"{"bin":"a.js"}"#)]).unwrap();

@@ -405,7 +405,8 @@ impl Provider for Node {
                      `bamix.yaml` with your own build/install steps, or pass --build and --install"
                 )
             })?;
-        // The lock file's layout is recreated by unpacking.
+        // The lock file's layout is recreated by unpacking. A tarball may list directories
+        // without `x`, which has to be added before anything is unpacked into them.
         let (unpack, prune, restore) = if needs.vendor {
             (
                 "rm -rf node_modules npm-shrinkwrap.json\n\
@@ -414,10 +415,10 @@ impl Provider for Node {
                  [ -n \"$packages\" ] || continue\n  \
                  (cd \"$packages\" && find . -name '*.tgz' | LC_ALL=C sort) | while read -r f; do\n    \
                  mkdir -p \"${f%.tgz}\"\n    \
-                 tar -xzf \"$packages/$f\" -C \"${f%.tgz}\" --strip-components=1\n  \
+                 tar -xzf \"$packages/$f\" -C \"${f%.tgz}\" --strip-components=1 --delay-directory-restore\n    \
+                 chmod -R u+rwX \"${f%.tgz}\"\n  \
                  done\n\
                  done\n\
-                 chmod -R u+rwX node_modules\n\
                  npm rebuild --ignore-scripts --no-audit --no-fund\n",
                 "if [ -n \"${nodeDevPackages:-}\" ]; then\n  \
                  (cd \"$nodeDevPackages\" && find . -name '*.tgz') | while read -r f; do rm -rf \"${f%.tgz}\"; done\n\
