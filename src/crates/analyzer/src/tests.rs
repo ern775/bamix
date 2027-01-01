@@ -590,6 +590,20 @@ fn node_dependencies_are_vendored_from_the_lock_file() {
 }
 
 #[test]
+fn node_production_build_script_is_preferred() {
+    let package =
+        r#"{"bin":"a.js","devDependencies":{"b":"1"},"scripts":{"build":"b","build:prod":"b -p"}}"#;
+    let a = analyze(&[("package.json", package), ("package-lock.json", "{}")]).unwrap();
+    assert!(a.plan.build.contains("npm run build:prod\n"));
+    assert!(!a.plan.build.contains("npm run build\n"));
+
+    let package = r#"{"bin":"a.js","devDependencies":{"b":"1"},"scripts":{"build:prod":"b"}}"#;
+    let a = analyze(&[("package.json", package), ("package-lock.json", "{}")]).unwrap();
+    assert!(a.plan.build.contains("npm run build:prod\n"));
+    assert!(a.plan.build.contains("${nodeDevPackages:-}"));
+}
+
+#[test]
 fn node_requirements_do_not_need_a_program() {
     let needs = crate::node::requirements(r#"{"dependencies":{"b":"1"}}"#).unwrap();
     assert!(needs.vendor && !needs.program);

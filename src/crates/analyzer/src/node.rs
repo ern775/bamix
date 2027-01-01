@@ -29,6 +29,8 @@ pub struct Requirements {
     pub dependencies: Vec<String>,
     /// The names in `devDependencies`, if a build script needs them.
     pub dev_dependencies: Vec<String>,
+    /// The script that builds the project: `build:prod`, else `build`.
+    pub script: Option<&'static str>,
     /// Whether packages have to be fetched.
     pub vendor: bool,
     /// Whether `package.json` names a program to install.
@@ -49,7 +51,10 @@ pub fn requirements(package_json: &str) -> Result<Requirements> {
         .get("electron")
         .or_else(|| p.dependencies.get("electron"))
         .map(electron_attribute);
-    let dev_dependencies: Vec<String> = if p.scripts.contains_key("build") {
+    let script = ["build:prod", "build"]
+        .into_iter()
+        .find(|s| p.scripts.contains_key(*s));
+    let dev_dependencies: Vec<String> = if script.is_some() {
         p.dev_dependencies.into_keys().collect()
     } else {
         Vec::new()
@@ -61,6 +66,7 @@ pub fn requirements(package_json: &str) -> Result<Requirements> {
     Ok(Requirements {
         dependencies: p.dependencies.into_keys().collect(),
         dev_dependencies,
+        script,
         vendor,
         program,
         electron,

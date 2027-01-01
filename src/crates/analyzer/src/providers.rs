@@ -431,6 +431,10 @@ impl Provider for Node {
         } else {
             ("", "", "")
         };
+        let run = needs
+            .script
+            .map(|script| format!("npm run {script}\n"))
+            .unwrap_or_default();
         let mut native_build_inputs = vec!["nodejs".to_string()];
         let (pack, install) = match needs.electron.filter(|_| !needs.program) {
             // An application is run from its own tree: `npm pack` would leave out
@@ -489,7 +493,7 @@ impl Provider for Node {
                      npm_config_update_notifier=false\n\
                      {unpack}\
                      patchShebangs --build .\n\
-                     npm run build --if-present\n\
+                     {run}\
                      {prune}\
                      {pack}"
                 ),
