@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
-use common::NodePackage;
+use common::{Arch, NodePackage};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -32,14 +32,37 @@ struct Entry {
     has_install_script: bool,
     os: Option<Vec<String>>,
     cpu: Option<Vec<String>>,
+    libc: Option<Vec<String>>,
+}
+
+impl Entry {
+    /// `Some(None)` if both architectures of a Linux builder need the package, `None` if
+    /// neither does.
+    fn builders(&self) -> Option<Option<Arch>> {
+        if !allows(&self.os, "linux") || !allows(&self.libc, "glibc") {
+            return None;
+        }
+        match (allows(&self.cpu, "x64"), allows(&self.cpu, "arm64")) {
+            (true, true) => Some(None),
+            (true, false) => Some(Some(Arch::X86_64)),
+            (false, true) => Some(Some(Arch::Aarch64)),
+            (false, false) => None,
+        }
+    }
+}
+
+/// npm's rule for `os`, `cpu` and `libc`: no `!value`, and `value` if any are named.
+fn allows(list: &Option<Vec<String>>, value: &str) -> bool {
+    let Some(list) = list else { return true };
+    let mut named = list.iter().filter(|v| !v.starts_with('!')).peekable();
+    !list.iter().any(|v| v.strip_prefix('!') == Some(value))
+        && (named.peek().is_none() || named.any(|v| v == value))
 }
 
 #[derive(Debug)]
 pub(crate) struct Locked {
     pub packages: Vec<NodePackage>,
     pub dev_packages: Vec<NodePackage>,
-    /// Optional packages limited to some platforms.
-    pub skipped: Vec<String>,
     pub install_scripts: Vec<String>,
 }
 
@@ -66,7 +89,6 @@ pub(crate) fn packages(
     let mut locked = Locked {
         packages: Vec::new(),
         dev_packages: Vec::new(),
-        skipped: Vec::new(),
         install_scripts: Vec::new(),
     };
     for (path, entry) in lock.packages {
@@ -79,10 +101,12 @@ pub(crate) fn packages(
         if entry.link {
             bail!("{path} is a link to a local directory, which is not supported yet");
         }
-        if entry.optional && (entry.os.is_some() || entry.cpu.is_some()) {
-            locked.skipped.push(path);
-            continue;
-        }
+        // like npm, leave out optional packages that are for other platforms
+        let arch = match entry.builders() {
+            _ if !entry.optional => None,
+            Some(arch) => arch,
+            None => continue,
+        };
         let url = entry
             .resolved
             .filter(|u| u.starts_with("https://"))
@@ -105,7 +129,7 @@ pub(crate) fn packages(
             path,
             url,
             integrity,
-            arch: None,
+            arch,
         });
     }
     Ok(locked)
@@ -140,7 +164,6 @@ mod tests {
         assert_eq!(locked.packages.len(), 1);
         assert_eq!(locked.packages[0].path, "node_modules/a");
         assert_eq!(locked.packages[0].integrity, "sha512-a");
-        assert_eq!(locked.skipped, ["node_modules/mac"]);
         assert_eq!(locked.install_scripts, ["node_modules/a"]);
         assert!(locked.dev_packages.is_empty());
     }
@@ -153,6 +176,46 @@ mod tests {
         assert_eq!(locked.dev_packages[0].path, "node_modules/tool");
         let err = packages(LOCK, &[], &["new".into()]).unwrap_err();
         assert!(err.to_string().contains("out of date"), "{err}");
+    }
+
+    #[test]
+    fn platform_packages_are_kept_for_linux_builders() {
+        let entry = |name: &str, limits: &str| {
+            format!(
+                r#""node_modules/{name}": {{ "optional": true, {limits},
+                    "resolved": "https://example.com/{name}.tgz", "integrity": "sha512-a" }}"#
+            )
+        };
+        let entries = [
+            entry("x64", r#""os": ["linux"], "cpu": ["x64"]"#),
+            entry(
+                "arm64",
+                r#""os": ["linux"], "cpu": ["arm64"], "libc": ["glibc"]"#,
+            ),
+            entry("both", r#""os": ["!win32"]"#),
+            entry("arm", r#""os": ["linux"], "cpu": ["arm"]"#),
+            entry(
+                "musl",
+                r#""os": ["linux"], "cpu": ["x64"], "libc": ["musl"]"#,
+            ),
+            entry("win", r#""os": ["win32"], "cpu": ["x64"]"#),
+        ]
+        .join(",");
+        let lock = format!(r#"{{ "lockfileVersion": 3, "packages": {{ {entries} }} }}"#);
+        let locked = packages(&lock, &[], &[]).unwrap();
+        let kept: Vec<_> = locked
+            .packages
+            .iter()
+            .map(|p| (p.path.as_str(), p.arch))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("node_modules/arm64", Some(Arch::Aarch64)),
+                ("node_modules/both", None),
+                ("node_modules/x64", Some(Arch::X86_64)),
+            ]
+        );
     }
 
     #[test]

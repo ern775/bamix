@@ -187,12 +187,6 @@ pub fn fetch_and_analyze(
                     .context("node_vendor needs a package-lock.json in the repository")?;
                 let needs = node::requirements(&package)?;
                 let locked = npm::packages(&lock, &needs.dependencies, &needs.dev_dependencies)?;
-                if !locked.skipped.is_empty() {
-                    notes.push(format!(
-                        "left out optional packages for specific platforms: {}",
-                        locked.skipped.join(", ")
-                    ));
-                }
                 if !locked.install_scripts.is_empty() {
                     notes.push(format!(
                         "install scripts do not run for: {}",
