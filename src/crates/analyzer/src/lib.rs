@@ -163,7 +163,7 @@ pub fn fetch_and_analyze(
                 let locked = uv::wheels(&lock)?;
                 if !locked.skipped.is_empty() {
                     notes.push(format!(
-                        "no pure-Python wheel for: {}; the build fails if one of them is needed",
+                        "no Linux wheel for: {}; the build fails if one of them is needed",
                         locked.skipped.join(", ")
                     ));
                 }
@@ -216,6 +216,18 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
     // both steps given: the user wants their own build, not the project's Nix file
     if manual && plan.project_nix.is_some() {
         plan = BuildPlan::default();
+    }
+
+    // compiled wheels expect libraries where other distributions have them
+    if fetched
+        .python_wheels
+        .iter()
+        .any(|w| w.target().is_some_and(|t| t.arch.is_some()))
+    {
+        push_unique(&mut plan.native_build_inputs, "autoPatchelfHook");
+        for lib in ["stdenv.cc.cc.lib", "zlib"] {
+            push_unique(&mut plan.build_inputs, lib);
+        }
     }
 
     if opts.accept_hints {

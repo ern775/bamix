@@ -53,7 +53,7 @@ struct LockedWheel {
 #[derive(Debug)]
 pub(crate) struct Locked {
     pub wheels: Vec<Wheel>,
-    /// Dependencies without a pure-Python wheel. Some may only be for other platforms.
+    /// Dependencies without a wheel for Linux. Some may only be for other platforms.
     pub skipped: Vec<String>,
 }
 
@@ -102,15 +102,23 @@ pub(crate) fn wheels(lock: &str) -> Result<Locked> {
         }
         let mut found = false;
         for w in &p.wheels {
-            let Some(url) = w.url.as_ref().filter(|u| u.ends_with("-none-any.whl")) else {
+            let Some(url) = &w.url else {
                 continue;
             };
-            let sha256 = w
+            let mut wheel = Wheel {
+                url: url.clone(),
+                sha256: String::new(),
+            };
+            if wheel.target().is_none() {
+                continue;
+            }
+            wheel.sha256 = w
                 .hash
                 .as_deref()
                 .and_then(|h| h.strip_prefix("sha256:"))
-                .with_context(|| format!("uv.lock has no sha256 for {}", p.name))?;
-            wheels.insert(url.clone(), sha256.to_string());
+                .with_context(|| format!("uv.lock has no sha256 for {}", p.name))?
+                .to_string();
+            wheels.insert(url.clone(), wheel);
             found = true;
         }
         if !found {
@@ -118,10 +126,7 @@ pub(crate) fn wheels(lock: &str) -> Result<Locked> {
         }
     }
     Ok(Locked {
-        wheels: wheels
-            .into_iter()
-            .map(|(url, sha256)| Wheel { url, sha256 })
-            .collect(),
+        wheels: wheels.into_values().collect(),
         skipped: skipped.into_iter().collect(),
     })
 }
@@ -167,7 +172,7 @@ mod tests {
         name = "native"
         version = "1.0"
         source = { registry = "https://pypi.org/simple" }
-        wheels = [{ url = "https://example.com/native-1.0-cp312-cp312-linux_x86_64.whl", hash = "sha256:cc" }]
+        wheels = [{ url = "https://example.com/native-1.0-cp312-cp312-win_amd64.whl", hash = "sha256:cc" }]
 
         [[package]]
         name = "unused"
@@ -177,11 +182,20 @@ mod tests {
     "#;
 
     #[test]
-    fn collects_the_pure_wheels_of_runtime_dependencies() {
+    fn collects_the_wheels_of_runtime_dependencies() {
         let locked = wheels(LOCK).unwrap();
         let hashes: Vec<&str> = locked.wheels.iter().map(|w| w.sha256.as_str()).collect();
         assert_eq!(hashes, ["aa", "b2"]);
         assert_eq!(locked.skipped, ["native"]);
+    }
+
+    #[test]
+    fn collects_compiled_wheels_for_linux() {
+        let lock = LOCK.replace("win_amd64", "manylinux_2_17_x86_64");
+        let locked = wheels(&lock).unwrap();
+        let hashes: Vec<&str> = locked.wheels.iter().map(|w| w.sha256.as_str()).collect();
+        assert_eq!(hashes, ["aa", "b2", "cc"]);
+        assert!(locked.skipped.is_empty());
     }
 
     #[test]

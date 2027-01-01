@@ -400,6 +400,16 @@ fn python_dependencies_come_from_the_lock_file() {
     }];
     let spec = build_spec(&f, &SpecOptions::default()).unwrap();
     assert_eq!(spec.python_wheels, f.python_wheels);
+    assert!(spec.build_inputs.is_empty());
+
+    f.python_wheels[0].url =
+        "https://example.com/a-1.0-cp313-cp313-manylinux_2_17_x86_64.whl".into();
+    let spec = build_spec(&f, &SpecOptions::default()).unwrap();
+    assert!(
+        spec.native_build_inputs
+            .contains(&"autoPatchelfHook".to_string())
+    );
+    assert_eq!(spec.build_inputs, ["stdenv.cc.cc.lib", "zlib"]);
 }
 
 #[test]
