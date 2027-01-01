@@ -182,12 +182,16 @@ fn pkg_list(pkgs: &[String]) -> String {
         .join(" ")
 }
 
+fn arch_condition(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "pkgs.stdenv.hostPlatform.isx86_64",
+        Arch::Aarch64 => "pkgs.stdenv.hostPlatform.isAarch64",
+    }
+}
+
 /// The Nix condition under which the builder can install a wheel of `target`.
 fn wheel_condition(target: Target) -> Option<String> {
-    let arch = target.arch.map(|a| match a {
-        Arch::X86_64 => "pkgs.stdenv.hostPlatform.isx86_64".to_string(),
-        Arch::Aarch64 => "pkgs.stdenv.hostPlatform.isAarch64".to_string(),
-    });
+    let arch = target.arch.map(|a| arch_condition(a).to_string());
     let python = match target.python {
         PythonTag::Any => None,
         PythonTag::Only(m) => Some(format!("pkgs.python3.pythonVersion == \"3.{m}\"")),
@@ -220,18 +224,9 @@ fn python_wheels(wheels: &[Wheel]) -> String {
             )
         })
         .collect();
-    // stripping can corrupt the libraries that compiled wheels ship
-    let strip = if wheels
-        .iter()
-        .any(|w| w.target().is_some_and(|t| t.arch.is_some()))
-    {
-        "  dontStrip = true;\n"
-    } else {
-        ""
-    };
     format!(
         "  pythonWheels = pkgs.linkFarm \"python-wheels\" (builtins.filter (w: w.fits or true) [\n\
-         {entries}  ]);\n{strip}"
+         {entries}  ]);\n"
     )
 }
 
@@ -243,8 +238,11 @@ fn node_packages(var: &str, dir: &str, packages: &[NodePackage]) -> String {
     let entries: String = packages
         .iter()
         .map(|p| {
+            let fits = p.arch.map_or_else(String::new, |a| {
+                format!("      fits = {};\n", arch_condition(a))
+            });
             format!(
-                "    {{\n      name = {};\n      path = pkgs.fetchurl {{\n        \
+                "    {{\n      name = {};\n{fits}      path = pkgs.fetchurl {{\n        \
                  name = \"package.tgz\";\n        url = {};\n        hash = {};\n      }};\n    }}\n",
                 nix_string(&format!("{}.tgz", p.path)),
                 nix_string(&p.url),
@@ -252,7 +250,9 @@ fn node_packages(var: &str, dir: &str, packages: &[NodePackage]) -> String {
             )
         })
         .collect();
-    format!("  {var} = pkgs.linkFarm \"{dir}\" [\n{entries}  ];\n")
+    format!(
+        "  {var} = pkgs.linkFarm \"{dir}\" (builtins.filter (p: p.fits or true) [\n{entries}  ]);\n"
+    )
 }
 
 pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
@@ -343,6 +343,18 @@ pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
             &spec.node_dev_packages,
         );
 
+    // stripping can corrupt the binaries that wheels and platform packages ship
+    let compiled = spec
+        .python_wheels
+        .iter()
+        .any(|w| w.target().is_some_and(|t| t.arch.is_some()))
+        || spec.node_packages.iter().any(|p| p.arch.is_some());
+    let strip = if compiled {
+        "  dontStrip = true;\n"
+    } else {
+        ""
+    };
+
     let default_nix = format!(
         r#"let
   pkgs = import (builtins.fetchTarball {{
@@ -354,7 +366,7 @@ in
 pkgs.stdenv.mkDerivation {{
   name = {name};
   inherit src;
-{cargo_deps}{go_modules}{python_wheels}{node_packages}  nativeBuildInputs = [ {native} ];
+{cargo_deps}{go_modules}{python_wheels}{node_packages}{strip}  nativeBuildInputs = [ {native} ];
   buildInputs = [ {build} ];
   PREFIX = placeholder "out";
 {phases}}}
@@ -506,6 +518,7 @@ mod tests {
             path: "node_modules/@s/a".into(),
             url: "https://example.com/a.tgz".into(),
             integrity: integrity.clone(),
+            arch: None,
         }];
         let nix = render(&s).unwrap().default_nix;
         assert!(
@@ -519,6 +532,33 @@ mod tests {
         let nix = render(&s).unwrap().default_nix;
         assert!(nix.contains("nodeDevPackages = pkgs.linkFarm"), "{nix}");
         assert!(!nix.contains("nodePackages ="), "{nix}");
+    }
+
+    #[test]
+    fn node_platform_packages_are_fetched_only_where_they_fit() {
+        let mut s = hello();
+        let package = |path: &str, arch| crate::NodePackage {
+            path: path.into(),
+            url: "https://example.com/a.tgz".into(),
+            integrity: format!("sha512-{}==", "A".repeat(86)),
+            arch,
+        };
+        s.node_dev_packages = vec![package("node_modules/a", Some(Arch::Aarch64))];
+        let nix = render(&s).unwrap().default_nix;
+        assert!(
+            nix.contains("fits = pkgs.stdenv.hostPlatform.isAarch64;"),
+            "{nix}"
+        );
+        assert!(!nix.contains("dontStrip"), "{nix}");
+        assert!(s.to_yaml().unwrap().contains("arch: aarch64"));
+
+        s.node_packages = vec![package("node_modules/b", Some(Arch::X86_64))];
+        s.python_wheels = vec![Wheel {
+            url: "https://example.com/c-1-cp312-cp312-manylinux_2_17_x86_64.whl".into(),
+            sha256: "a".repeat(64),
+        }];
+        let nix = render(&s).unwrap().default_nix;
+        assert_eq!(nix.matches("dontStrip").count(), 1, "{nix}");
     }
 
     fn project(kind: ProjectNix) -> JobSpec {

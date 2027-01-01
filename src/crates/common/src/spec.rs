@@ -99,7 +99,8 @@ pub struct Target {
     pub python: PythonTag,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Arch {
     X86_64,
     Aarch64,
@@ -122,6 +123,9 @@ pub struct NodePackage {
     pub url: String,
     /// SRI, as lock files record it.
     pub integrity: String,
+    /// The only builders that need it; `None` for all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<Arch>,
 }
 
 /// The project's own Nix file, built instead of a derivation made by bamix.

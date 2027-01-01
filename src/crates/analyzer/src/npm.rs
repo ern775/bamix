@@ -105,6 +105,7 @@ pub(crate) fn packages(
             path,
             url,
             integrity,
+            arch: None,
         });
     }
     Ok(locked)

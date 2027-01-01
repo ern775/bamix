@@ -436,6 +436,7 @@ mod tests {
             path: path.into(),
             url: "https://example.com/a.tgz".into(),
             integrity: format!("sha512-{}", "a".repeat(88)),
+            arch: None,
         };
         let mut s = hello();
         s.node_packages = vec![
