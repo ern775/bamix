@@ -347,10 +347,14 @@ async fn work_directories_are_private() {
 }
 
 #[tokio::test]
-async fn results_are_rooted_only_when_a_root_dir_is_set() {
+async fn results_are_linked_only_when_asked() {
     let tmp = tempfile::tempdir().unwrap();
     let mut o = opts(tmp.path(), Mode::Ok);
     run_job_as("plain".into(), &spec(), &o, None).await.unwrap();
+    o.out_link = Some("result".into());
+    run_job_as("linked".into(), &spec(), &o, None)
+        .await
+        .unwrap();
     o.root_dir = Some(tmp.path().join("roots"));
     run_job_as("rooted".into(), &spec(), &o, None)
         .await
@@ -359,10 +363,11 @@ async fn results_are_rooted_only_when_a_root_dir_is_set() {
     let calls = std::fs::read_to_string(tmp.path().join("build.log")).unwrap();
     let calls: Vec<&str> = calls.lines().collect();
     assert!(calls[0].ends_with("--no-link"), "{}", calls[0]);
+    assert!(calls[1].ends_with("--out-link result"), "{}", calls[1]);
     let link = tmp.path().join("roots/rooted");
     assert!(
-        calls[1].ends_with(&format!("--out-link {}", link.display())),
+        calls[2].ends_with(&format!("--out-link {}", link.display())),
         "{}",
-        calls[1]
+        calls[2]
     );
 }

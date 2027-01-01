@@ -50,6 +50,8 @@ pub struct RunOptions {
     pub keep_workdir: bool,
     /// Register each result as a GC root named after the job id. See `roots::GcRoots`.
     pub root_dir: Option<PathBuf>,
+    /// Link the result here. Ignored if `root_dir` is set.
+    pub out_link: Option<PathBuf>,
     pub require_sandbox: bool,
     pub log_tail_lines: usize,
     /// Nix ignores these unless the user running it is in `trusted-users`.
@@ -64,6 +66,7 @@ impl Default for RunOptions {
             timeout: Duration::from_secs(3600),
             keep_workdir: false,
             root_dir: None,
+            out_link: None,
             require_sandbox: true,
             log_tail_lines: 200,
             substituters: Vec::new(),
@@ -333,8 +336,9 @@ pub async fn run_job_as(
         .args(rendered.build_args(&work.path, nixpkgs.as_deref()))
         // its entries would be readable by a restricted evaluation
         .env_remove("NIX_PATH");
-    match &opts.root_dir {
-        Some(dir) => build.arg("--out-link").arg(dir.join(&job_id)),
+    let root = opts.root_dir.as_ref().map(|dir| dir.join(&job_id));
+    match root.as_ref().or(opts.out_link.as_ref()) {
+        Some(link) => build.arg("--out-link").arg(link),
         None => build.arg("--no-link"),
     };
     add_substituters(&mut build, &opts.substituters);
