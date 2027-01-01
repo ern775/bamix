@@ -296,9 +296,23 @@ pub async fn run_job_as(
     rendered.write_to(&work.path)?;
 
     let started = Instant::now();
+    let nixpkgs = match rendered.nixpkgs_expr() {
+        Some(expr) => {
+            let eval = nix_cmd(opts, &["eval", "--raw", "--expr", expr]);
+            let cap = run_streaming(eval, opts.timeout, log.as_ref(), opts.log_tail_lines).await?;
+            if cap.timed_out || !cap.status.is_some_and(|s| s.success()) {
+                let build_secs = started.elapsed().as_secs_f64();
+                return Ok(BuildOutcome::Failed(
+                    failure_report(opts, job_id, &cap, build_secs).await,
+                ));
+            }
+            Some(cap.stdout)
+        }
+        None => None,
+    };
     let mut build = nix_cmd(opts, &["build", "--json", "-L"]);
     build
-        .args(rendered.build_args(&work.path))
+        .args(rendered.build_args(&work.path, nixpkgs.as_deref()))
         // its entries would be readable by a restricted evaluation
         .env_remove("NIX_PATH");
     match &opts.root_dir {

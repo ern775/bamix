@@ -38,7 +38,7 @@ enum Kind {
     /// The derivation bamix writes, with its phase scripts.
     Generated,
     DefaultNix {
-        nixpkgs_url: String,
+        nixpkgs: String,
     },
     Flake {
         reference: String,
@@ -80,24 +80,35 @@ impl RenderedJob {
         Ok(())
     }
 
+    /// Expression for the store path `build_args` needs as `<nixpkgs>`. Restricted mode in
+    /// newer nix refuses a search path entry that is a url.
+    pub fn nixpkgs_expr(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::DefaultNix { nixpkgs } => Some(nixpkgs),
+            _ => None,
+        }
+    }
+
     /// Arguments that make `nix build` build the job written to `dir`.
     ///
     /// A project's own Nix code is untrusted and evaluated outside the sandbox, so it must
     /// not be able to read files of this machine.
-    pub fn build_args(&self, dir: &Path) -> Vec<String> {
+    pub fn build_args(&self, dir: &Path, nixpkgs: Option<&str>) -> Vec<String> {
         let file = dir.join("default.nix").to_string_lossy().into_owned();
         let args: &[&str] = match &self.kind {
             Kind::Generated => &["-f", &file],
-            Kind::DefaultNix { nixpkgs_url } => &[
+            Kind::DefaultNix { .. } => &[
                 "--option",
                 "restrict-eval",
                 "true",
                 "--option",
                 "nix-path",
-                &format!("nixpkgs={nixpkgs_url}"),
+                "",
                 "--option",
                 "allowed-uris",
-                "https:",
+                "https: git+https:",
+                "-I",
+                &format!("nixpkgs={}", nixpkgs.unwrap_or_default()),
                 "-I",
                 &format!("bamix-job={}", dir.display()),
                 "-f",
@@ -144,8 +155,12 @@ fn render_project(spec: &JobSpec, project: ProjectNix) -> Result<RenderedJob> {
                 nix_string(rev),
                 nix_string(hash)
             );
-            let nixpkgs_url = nixpkgs_url(pin);
-            (Kind::DefaultNix { nixpkgs_url }, default_nix)
+            let nixpkgs = format!(
+                "builtins.fetchTarball {{ url = {}; sha256 = {}; }}",
+                nix_string(&nixpkgs_url(pin)),
+                nix_string(&pin.sha256)
+            );
+            (Kind::DefaultNix { nixpkgs }, default_nix)
         }
     };
     Ok(RenderedJob {
@@ -402,16 +417,20 @@ mod tests {
         assert!(out.default_nix.contains("builtins.fetchGit"));
         assert!(out.default_nix.contains("assert src.narHash == \"sha256-"));
         assert!(!out.default_nix.contains("mkDerivation"));
-        let args = out.build_args(Path::new("/job"));
+        assert!(out.nixpkgs_expr().unwrap().contains("sha256 = "));
+        let args = out.build_args(Path::new("/job"), Some("/nix/store/x-source"));
         assert!(args.join(" ").contains("--option restrict-eval true"));
+        assert!(args.iter().any(|a| a == "nixpkgs=/nix/store/x-source"));
         assert!(args.iter().any(|a| a == "bamix-job=/job"));
+        // newer nix checks fetchGit under the second scheme
+        assert!(args.iter().any(|a| a == "https: git+https:"));
     }
 
     #[test]
     fn flake_is_built_from_its_locked_reference() {
         let spec = project(ProjectNix::Flake);
         assert!(!spec.to_yaml().unwrap().contains("nixpkgs"));
-        let args = render(&spec).unwrap().build_args(Path::new("/job"));
+        let args = render(&spec).unwrap().build_args(Path::new("/job"), None);
         assert!(args.iter().any(|a| a == "--no-update-lock-file"));
         // nix 2.18 lets this one override the refusal above
         assert!(!args.iter().any(|a| a == "--no-write-lock-file"));
