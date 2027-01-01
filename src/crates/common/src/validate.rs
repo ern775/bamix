@@ -162,12 +162,10 @@ fn is_node_path(path: &str) -> bool {
     }
 }
 
-fn check_node_packages(packages: &[NodePackage]) -> Result<()> {
-    if packages.len() > MAX_NODE_PACKAGES {
-        bail!(
-            "too many node packages ({} > {MAX_NODE_PACKAGES})",
-            packages.len()
-        );
+fn check_node_packages<'a>(packages: impl Iterator<Item = &'a NodePackage> + Clone) -> Result<()> {
+    let count = packages.clone().count();
+    if count > MAX_NODE_PACKAGES {
+        bail!("too many node packages ({count} > {MAX_NODE_PACKAGES})");
     }
     let mut paths = BTreeSet::new();
     for p in packages {
@@ -275,7 +273,7 @@ impl JobSpec {
         }
 
         check_wheels(&self.python_wheels)?;
-        check_node_packages(&self.node_packages)?;
+        check_node_packages(self.node_packages.iter().chain(&self.node_dev_packages))?;
 
         let n_pkgs = self.native_build_inputs.len() + self.build_inputs.len();
         if n_pkgs > MAX_PACKAGES {
@@ -323,6 +321,7 @@ impl JobSpec {
             || self.go_vendor_hash.is_some()
             || !self.python_wheels.is_empty()
             || !self.node_packages.is_empty()
+            || !self.node_dev_packages.is_empty()
             || !self.env.is_empty()
             || [&self.configure, &self.build, &self.check, &self.install]
                 .iter()
@@ -460,6 +459,12 @@ mod tests {
             assert!(s.validate().is_err(), "accepted {bad:?}");
         }
         s.node_packages = vec![package("node_modules/a"), package("node_modules/a")];
+        assert!(s.validate().is_err());
+
+        s.node_packages = vec![package("node_modules/a")];
+        s.node_dev_packages = vec![package("node_modules/a")];
+        assert!(s.validate().is_err());
+        s.node_dev_packages = vec![package("node_modules/..")];
         assert!(s.validate().is_err());
     }
 

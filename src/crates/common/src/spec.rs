@@ -169,6 +169,9 @@ pub struct JobSpec {
     /// Node dependencies, which the build finds in `$nodePackages` as `<path>.tgz`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub node_packages: Vec<NodePackage>,
+    /// Only the build needs these; it finds them in `$nodeDevPackages`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_dev_packages: Vec<NodePackage>,
     /// Extra environment variables exported before every phase script.
     #[serde(default)]
     pub env: BTreeMap<String, String>,

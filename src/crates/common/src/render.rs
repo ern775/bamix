@@ -236,7 +236,7 @@ fn python_wheels(wheels: &[Wheel]) -> String {
 }
 
 /// The `.tgz` suffix keeps a package from being in the way of the ones nested inside it.
-fn node_packages(packages: &[NodePackage]) -> String {
+fn node_packages(var: &str, dir: &str, packages: &[NodePackage]) -> String {
     if packages.is_empty() {
         return String::new();
     }
@@ -252,7 +252,7 @@ fn node_packages(packages: &[NodePackage]) -> String {
             )
         })
         .collect();
-    format!("  nodePackages = pkgs.linkFarm \"node-packages\" [\n{entries}  ];\n")
+    format!("  {var} = pkgs.linkFarm \"{dir}\" [\n{entries}  ];\n")
 }
 
 pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
@@ -336,7 +336,12 @@ pub fn render(spec: &JobSpec) -> Result<RenderedJob> {
         });
 
     let python_wheels = python_wheels(&spec.python_wheels);
-    let node_packages = node_packages(&spec.node_packages);
+    let node_packages = node_packages("nodePackages", "node-packages", &spec.node_packages)
+        + &node_packages(
+            "nodeDevPackages",
+            "node-dev-packages",
+            &spec.node_dev_packages,
+        );
 
     let default_nix = format!(
         r#"let
@@ -508,6 +513,12 @@ mod tests {
             "{nix}"
         );
         assert!(nix.contains(r#"name = "node_modules/@s/a.tgz";"#), "{nix}");
+        assert!(!nix.contains("nodeDevPackages"), "{nix}");
+
+        s.node_dev_packages = std::mem::take(&mut s.node_packages);
+        let nix = render(&s).unwrap().default_nix;
+        assert!(nix.contains("nodeDevPackages = pkgs.linkFarm"), "{nix}");
+        assert!(!nix.contains("nodePackages ="), "{nix}");
     }
 
     fn project(kind: ProjectNix) -> JobSpec {

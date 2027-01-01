@@ -313,6 +313,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
         go_vendor_hash: plan.go_vendor.then(|| go::UNKNOWN_HASH.into()),
         python_wheels: fetched.python_wheels.clone(),
         node_packages: fetched.node_packages.clone(),
+        node_dev_packages: vec![],
         env: plan.env,
         configure: plan.configure,
         build: plan.build,
