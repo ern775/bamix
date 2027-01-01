@@ -22,6 +22,9 @@ pub struct FetchOptions {
     pub timeout: Duration,
     /// nix binary used for `nix hash path`.
     pub nix_bin: PathBuf,
+    /// Bare repository that keeps fetched commits, so that later fetches download only what is
+    /// new. Must be an absolute path.
+    pub cache: Option<PathBuf>,
     /// Called when a step of the analysis starts, and again with its duration when it ends.
     pub progress: fn(&str, Option<Duration>),
 }
@@ -32,6 +35,7 @@ impl Default for FetchOptions {
             allow_local: false,
             timeout: Duration::from_secs(600),
             nix_bin: "nix".into(),
+            cache: None,
             progress: |_, _| {},
         }
     }
@@ -190,6 +194,67 @@ pub fn resolve_rev(opts: &FetchOptions, url: &str, reference: Option<&str>) -> R
     })
 }
 
+fn fetch_cached(opts: &FetchOptions, url: &str, rev: &str, cache: &Path) -> Result<()> {
+    let t = opts.timeout;
+    std::fs::create_dir_all(cache).context("cannot create the source cache")?;
+    run(
+        git(opts).args(["init", "-q", "--bare"]).arg(cache),
+        "git init",
+        t,
+    )?;
+    let kept = format!("refs/bamix/{}", rev.to_ascii_lowercase());
+    let git_dir = || {
+        let mut c = git(opts);
+        c.arg("--git-dir").arg(cache);
+        c
+    };
+    let cached = run(
+        git_dir().args(["rev-parse", "-q", "--verify", &format!("{kept}^{{commit}}")]),
+        "git rev-parse",
+        t,
+    );
+    if cached.is_ok() {
+        return Ok(());
+    }
+    fetch_commit(opts, url, rev, cache)?;
+    run(
+        git_dir().args(["update-ref", &kept, rev]),
+        "git update-ref",
+        t,
+    )?;
+    Ok(())
+}
+
+fn fetch_commit(opts: &FetchOptions, url: &str, rev: &str, git_dir: &Path) -> Result<()> {
+    let t = opts.timeout;
+    let fetch = || {
+        let mut c = git(opts);
+        c.arg("--git-dir").arg(git_dir).args(["fetch", "-q"]);
+        c
+    };
+    // Fetching a single commit by hash works on GitHub and most forges; otherwise fetch everything.
+    let shallow = run(
+        fetch().args(["--depth", "1"]).arg(url).arg(rev),
+        "git fetch",
+        t,
+    );
+    if let Err(e) = shallow {
+        // a link too slow for one commit would only be slower with the whole history
+        if e.is::<TimedOut>() {
+            return Err(e);
+        }
+        run(
+            fetch().arg(url).args([
+                "+refs/heads/*:refs/remotes/origin/*",
+                "+refs/tags/*:refs/tags/*",
+            ]),
+            "git fetch (full)",
+            t,
+        )?;
+    }
+    Ok(())
+}
+
 /// Checks out `rev` of `url` into `dest`, which must be empty or new.
 pub fn fetch_checkout(opts: &FetchOptions, url: &str, rev: &str, dest: &Path) -> Result<()> {
     check_remote(url)?;
@@ -200,38 +265,15 @@ pub fn fetch_checkout(opts: &FetchOptions, url: &str, rev: &str, dest: &Path) ->
     let d = dest.to_string_lossy().into_owned();
     let t = opts.timeout;
     run(git(opts).args(["init", "-q", &d]), "git init", t)?;
-    run(
-        git(opts)
-            .args(["-C", &d, "remote", "add", "origin"])
-            .arg(url),
-        "git remote add",
-        t,
-    )?;
-
-    // Fetching a single commit by hash works on GitHub and most forges; otherwise fetch everything.
-    let shallow = run(
-        git(opts).args(["-C", &d, "fetch", "-q", "--depth", "1", "origin", rev]),
-        "git fetch",
-        t,
-    );
-    if let Err(e) = shallow {
-        // a link too slow for one commit would only be slower with the whole history
-        if e.is::<TimedOut>() {
-            return Err(e);
+    match &opts.cache {
+        Some(cache) => {
+            fetch_cached(opts, url, rev, cache)?;
+            let mut objects = cache.join("objects").into_os_string().into_encoded_bytes();
+            objects.push(b'\n');
+            std::fs::write(dest.join(".git/objects/info/alternates"), objects)
+                .context("cannot use the source cache")?;
         }
-        run(
-            git(opts).args([
-                "-C",
-                &d,
-                "fetch",
-                "-q",
-                "origin",
-                "+refs/heads/*:refs/remotes/origin/*",
-                "+refs/tags/*:refs/tags/*",
-            ]),
-            "git fetch (full)",
-            t,
-        )?;
+        None => fetch_commit(opts, url, rev, &dest.join(".git"))?,
     }
     run(
         git(opts).args(["-C", &d, "checkout", "-q", "--detach", rev]),
@@ -569,6 +611,27 @@ mod tests {
         fetch_checkout(&opts(), &url, &second, dest2.path()).unwrap();
         assert!(dest2.path().join("second.txt").exists());
         assert!(fetch_checkout(&opts(), &url, "abc", dest2.path()).is_err());
+    }
+
+    #[test]
+    fn cached_commits_are_not_fetched_again() {
+        let (t, first, second) = origin();
+        let url = format!("file://{}", t.path().display());
+        let cache = tempfile::tempdir().unwrap();
+        let opts = FetchOptions {
+            cache: Some(cache.path().into()),
+            ..opts()
+        };
+        let dest = tempfile::tempdir().unwrap();
+        fetch_checkout(&opts, &url, &first, dest.path()).unwrap();
+        drop(t);
+
+        let again = tempfile::tempdir().unwrap();
+        fetch_checkout(&opts, &url, &first, again.path()).unwrap();
+        assert!(again.path().join("Makefile").exists());
+        assert!(!again.path().join("second.txt").exists());
+        let other = tempfile::tempdir().unwrap();
+        assert!(fetch_checkout(&opts, &url, &second, other.path()).is_err());
     }
 
     fn have_nix() -> bool {
