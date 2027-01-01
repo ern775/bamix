@@ -33,7 +33,7 @@ struct Cli {
 enum Cmd {
     /// Analyze a repository and print the frozen job spec (YAML on stdout, summary on stderr).
     Analyze {
-        /// https:// URL of a git repository
+        /// https:// URL of a git repository, or a GitHub /tree/<ref> URL
         url: String,
         #[command(flatten)]
         spec: SpecArgs,
@@ -46,7 +46,7 @@ enum Cmd {
     },
     /// Build a repository URL or a job.yaml, here or on a paired worker.
     Build {
-        /// https:// URL or path to a job.yaml
+        /// https:// URL (also GitHub /tree/<ref>) or path to a job.yaml
         target: String,
         #[command(flatten)]
         spec: SpecArgs,
@@ -90,7 +90,7 @@ enum Cmd {
     },
     /// Build, then run a program from the result.
     Run {
-        /// https:// URL or path to a job.yaml
+        /// https:// URL (also GitHub /tree/<ref>) or path to a job.yaml
         target: String,
         #[command(flatten)]
         spec: SpecArgs,

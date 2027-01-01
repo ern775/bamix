@@ -261,7 +261,7 @@ pub fn build_spec(fetched: &Fetched, opts: &SpecOptions) -> Result<JobSpec> {
     Ok(spec)
 }
 
-/// The whole pipeline for a public https repository.
+/// The whole pipeline for a public https repository, given by its URL or a GitHub tree URL.
 pub fn analyze_url(
     fetch: &FetchOptions,
     url: &str,
@@ -269,6 +269,11 @@ pub fn analyze_url(
     opts: &SpecOptions,
 ) -> Result<(JobSpec, Fetched)> {
     check_https_url(url)?;
+    let (url, tree_ref) = source::split_tree_url(url);
+    if reference.is_some() && tree_ref.is_some() {
+        bail!("the url already names a ref; drop --ref");
+    }
+    let reference = reference.or(tree_ref);
     let fetched = fetch_and_analyze(fetch, url, reference)?;
     let mut spec = build_spec(&fetched, opts)?;
     if spec.go_vendor_hash.is_some() {

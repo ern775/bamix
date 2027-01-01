@@ -310,6 +310,23 @@ pub fn normalize_to_sri(s: &str) -> Result<String> {
     bail!("unrecognised hash format from nix: {s:?}")
 }
 
+/// Splits `https://github.com/<owner>/<repo>/tree/<ref>` into the repository and the ref.
+/// Everything after `tree/` is the ref, since branch names may contain `/`.
+pub fn split_tree_url(url: &str) -> (&str, Option<&str>) {
+    let split = || {
+        let path = url.strip_prefix("https://github.com/")?;
+        let mut parts = path.splitn(4, '/');
+        let (owner, repo) = (parts.next()?, parts.next()?);
+        if parts.next()? != "tree" {
+            return None;
+        }
+        let reference = parts.next()?.trim_end_matches('/');
+        let repo_end = url.len() - path.len() + owner.len() + 1 + repo.len();
+        (!reference.is_empty()).then(|| (&url[..repo_end], Some(reference)))
+    };
+    split().unwrap_or((url, None))
+}
+
 /// `https://github.com/ern775/test-repo.git` -> `test-repo`, made safe for a job name.
 pub fn repo_name(url: &str) -> String {
     // only the path says what the project is called, never the host
@@ -376,6 +393,27 @@ mod tests {
         assert_eq!(repo_name("https://example.com/.hidden"), "hidden");
         assert_eq!(repo_name("https://"), "project");
         assert_eq!(repo_name("https://github.com"), "project");
+    }
+
+    #[test]
+    fn tree_urls_split_into_repository_and_ref() {
+        let repo = "https://github.com/Kopuz-org/kopuz";
+        for (tail, reference) in [
+            ("/tree/v1.5.0", "v1.5.0"),
+            ("/tree/v1.5.0/", "v1.5.0"),
+            ("/tree/feature/x", "feature/x"),
+        ] {
+            let url = format!("{repo}{tail}");
+            assert_eq!(split_tree_url(&url), (repo, Some(reference)));
+        }
+        for url in [
+            repo,
+            "https://github.com/Kopuz-org/kopuz/tree/",
+            "https://github.com/a/tree",
+            "https://example.com/a/b/tree/main",
+        ] {
+            assert_eq!(split_tree_url(url), (url, None));
+        }
     }
 
     fn sh(dir: &Path, args: &[&str]) {
