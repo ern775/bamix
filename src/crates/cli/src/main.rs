@@ -5,6 +5,7 @@ mod pair;
 mod run;
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
@@ -13,7 +14,7 @@ use std::time::Duration;
 use analyzer::{FetchOptions, SpecOptions};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use common::{JobSpec, NixpkgsPin};
+use common::{JobSpec, NixpkgsPin, printable};
 use pairing::{Machines, Record, default_machines_file};
 use tokio::sync::mpsc;
 use worker::runner::{BuildOutcome, RunOptions, run_job};
@@ -209,6 +210,20 @@ impl SpecArgs {
     }
 }
 
+fn use_colors() -> bool {
+    std::io::stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+        && std::env::var_os("TERM").is_none_or(|v| v != "dumb")
+}
+
+fn print_log(line: &str) {
+    eprintln!("{}", printable(line, use_colors()));
+}
+
+fn heading(title: &str) {
+    print_log(&format!("\x1b[1m== {title} ==\x1b[0m"));
+}
+
 fn indent(text: &str) -> String {
     text.trim_end()
         .lines()
@@ -218,7 +233,7 @@ fn indent(text: &str) -> String {
 }
 
 fn print_summary(spec: &JobSpec, fetched: Option<&analyzer::Fetched>) {
-    eprintln!("== job spec ==");
+    heading("job spec");
     if let common::Source::Git { url, rev, hash } = &spec.src {
         eprintln!("source:    {url} @ {rev}");
         eprintln!("hash:      {hash}");
@@ -323,27 +338,28 @@ async fn build(spec: &JobSpec, b: &BuildArgs) -> Result<BuildOutcome> {
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let printer = tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
-            eprintln!("| {line}");
+            print_log(&line);
         }
     });
-    eprintln!("== building ==");
+    heading("building");
     let outcome = run_job(spec, &opts, Some(tx)).await;
     let _ = printer.await;
     outcome
 }
 
 async fn build_on(record: &Record, spec: &JobSpec, b: &BuildArgs) -> Result<BuildOutcome> {
-    eprintln!("== building on {} ==", record.name);
+    heading(&format!("building on {}", record.name));
     let limit = Duration::from_secs(b.timeout_secs);
     remote::build(record, spec, limit, |progress| match progress {
         remote::Progress::Queued => eprintln!("waiting for another job to finish ..."),
-        remote::Progress::Log(line) => eprintln!("| {line}"),
+        remote::Progress::Log(line) => print_log(&line),
     })
     .await
 }
 
 async fn fetch_result(record: &Record, out_path: &str, nix_bin: &Path) -> Result<()> {
-    eprintln!("\n== fetching from {} ==", record.name);
+    eprintln!();
+    heading(&format!("fetching from {}", record.name));
     let link = Path::new("result");
     remote::fetch(record, out_path, nix_bin, link)
         .await
@@ -364,14 +380,17 @@ fn report(outcome: &BuildOutcome) {
             eprintln!("time:    {:.1}s", s.build_secs);
         }
         BuildOutcome::Failed(f) => {
-            eprintln!(
-                "\nBUILD FAILED (exit {:?}{}) after {:.1}s",
-                f.exit_code,
-                if f.timed_out { ", timed out" } else { "" },
+            let exit = f
+                .exit_code
+                .map_or_else(String::new, |code| format!(" (exit {code})"));
+            let timed_out = if f.timed_out { ", timed out" } else { "" };
+            eprintln!();
+            print_log(&format!(
+                "\x1b[31;1mBUILD FAILED\x1b[0m{exit}{timed_out} after {:.1}s",
                 f.build_secs
-            );
+            ));
             for l in f.log_tail.iter().chain(&f.error) {
-                eprintln!("  {l}");
+                print_log(&format!("  {l}"));
             }
             if f.error.iter().any(|l| l.contains("hash mismatch")) {
                 eprintln!(
@@ -485,7 +504,8 @@ async fn real_main() -> Result<ExitCode> {
                 return Ok(ExitCode::from(1));
             };
             let program = run::find_binary(Path::new(&ok.out_path), bin.as_deref(), &frozen.name)?;
-            eprintln!("\n== running {} ==", program.display());
+            eprintln!();
+            heading(&format!("running {}", program.display()));
             let status = std::process::Command::new(&program).args(&args).status()?;
             Ok(ExitCode::from(exit_status_code(status)))
         }

@@ -14,12 +14,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 pub use common::{BuildFailure, BuildOutcome, BuildSuccess};
-use common::{JobSpec, render};
+use common::{JobSpec, printable, render};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::nixjson;
+use crate::nixlog::NixLog;
 
 /// Receives build log lines as they are printed.
 pub type LogTx = UnboundedSender<String>;
@@ -30,6 +31,8 @@ const MAX_LINE_BYTES: u64 = 64 * 1024;
 
 /// Timeout for the short nix queries (config, path-info, log, sign).
 const QUERY_TIMEOUT: Duration = Duration::from_secs(120);
+
+const LOG_FORMAT: [&str; 2] = ["--log-format", "internal-json"];
 
 /// A binary cache `nix build` may fetch from, and the key its paths are signed with.
 #[derive(Debug, Clone)]
@@ -157,6 +160,7 @@ struct Captured {
 /// `tail_lines` of it. The whole group is killed on timeout or if the future is dropped.
 async fn run_streaming(
     mut cmd: Command,
+    mut format: Option<NixLog>,
     timeout: Duration,
     log: Option<&LogTx>,
     tail_lines: usize,
@@ -197,14 +201,20 @@ async fn run_streaming(
             let line = String::from_utf8_lossy(&raw)
                 .trim_end_matches(['\n', '\r'])
                 .to_string();
-            if let Some(tx) = &log {
-                let _ = tx.send(line.clone());
-            }
-            if tail_lines > 0 {
-                if tail.len() == tail_lines {
-                    tail.pop_front();
+            let lines = match &mut format {
+                Some(format) => format.lines(&line),
+                None => vec![line],
+            };
+            for line in lines {
+                if let Some(tx) = &log {
+                    let _ = tx.send(line.clone());
                 }
-                tail.push_back(line);
+                if tail_lines > 0 {
+                    if tail.len() == tail_lines {
+                        tail.pop_front();
+                    }
+                    tail.push_back(printable(&line, false));
+                }
             }
         }
         tail.into_iter().collect::<Vec<_>>()
@@ -230,6 +240,12 @@ async fn run_streaming(
     })
 }
 
+/// Runs a nix command started with `LOG_FORMAT`, whose output is part of the build log.
+async fn run_logged(cmd: Command, opts: &RunOptions, log: Option<&LogTx>) -> Result<Captured> {
+    let format = Some(NixLog::default());
+    run_streaming(cmd, format, opts.timeout, log, opts.log_tail_lines).await
+}
+
 pub(crate) fn nix_cmd(opts: &RunOptions, args: &[&str]) -> Command {
     let mut c = Command::new(&opts.nix_bin);
     c.args(["--extra-experimental-features", "nix-command"])
@@ -239,7 +255,7 @@ pub(crate) fn nix_cmd(opts: &RunOptions, args: &[&str]) -> Command {
 
 /// Runs a short nix command and returns its stdout.
 pub(crate) async fn nix_output(opts: &RunOptions, args: &[&str]) -> Result<String> {
-    let cap = run_streaming(nix_cmd(opts, args), QUERY_TIMEOUT, None, 20).await?;
+    let cap = run_streaming(nix_cmd(opts, args), None, QUERY_TIMEOUT, None, 20).await?;
     if cap.timed_out {
         bail!(
             "`nix {}` timed out after {}s",
@@ -298,8 +314,9 @@ pub async fn run_job_as(
     let started = Instant::now();
     let nixpkgs = match rendered.nixpkgs_expr() {
         Some(expr) => {
-            let eval = nix_cmd(opts, &["eval", "--raw", "--expr", expr]);
-            let cap = run_streaming(eval, opts.timeout, log.as_ref(), opts.log_tail_lines).await?;
+            let mut eval = nix_cmd(opts, &["eval", "--raw", "--expr", expr]);
+            eval.args(LOG_FORMAT);
+            let cap = run_logged(eval, opts, log.as_ref()).await?;
             if cap.timed_out || !cap.status.is_some_and(|s| s.success()) {
                 let build_secs = started.elapsed().as_secs_f64();
                 return Ok(BuildOutcome::Failed(
@@ -310,8 +327,9 @@ pub async fn run_job_as(
         }
         None => None,
     };
-    let mut build = nix_cmd(opts, &["build", "--json", "-L"]);
+    let mut build = nix_cmd(opts, &["build", "--json"]);
     build
+        .args(LOG_FORMAT)
         .args(rendered.build_args(&work.path, nixpkgs.as_deref()))
         // its entries would be readable by a restricted evaluation
         .env_remove("NIX_PATH");
@@ -320,7 +338,7 @@ pub async fn run_job_as(
         None => build.arg("--no-link"),
     };
     add_substituters(&mut build, &opts.substituters);
-    let cap = run_streaming(build, opts.timeout, log.as_ref(), opts.log_tail_lines).await?;
+    let cap = run_logged(build, opts, log.as_ref()).await?;
     let build_secs = started.elapsed().as_secs_f64();
 
     if cap.timed_out || !cap.status.is_some_and(|s| s.success()) {
