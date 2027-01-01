@@ -5,6 +5,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::files::RepoFiles;
+use crate::node;
 use crate::plan::BuildPlan;
 use crate::python;
 
@@ -33,11 +34,7 @@ pub fn all() -> Vec<Box<dyn Provider>> {
         Box::new(Autotools),
         Box::new(Cargo),
         Box::new(Go),
-        Box::new(Unsupported {
-            name: "node",
-            markers: &["package.json"],
-            why: "npm dependencies need a fixed-output fetch (not implemented yet)",
-        }),
+        Box::new(Node),
         Box::new(Python),
         Box::new(Makefile),
     ]
@@ -377,28 +374,47 @@ impl Provider for Python {
     }
 }
 
-struct Unsupported {
-    name: &'static str,
-    markers: &'static [&'static str],
-    why: &'static str,
-}
+struct Node;
 
-impl Provider for Unsupported {
+impl Provider for Node {
     fn name(&self) -> &'static str {
-        self.name
+        "node"
     }
 
     fn detect(&self, f: &RepoFiles) -> bool {
-        self.markers.iter().any(|m| f.has(m))
+        f.has("package.json")
     }
 
-    fn plan(&self, _f: &RepoFiles) -> Result<Planned> {
-        bail!(
-            "detected a {} project ({}); {}. Commit a `bamix.yaml` with your own \
-             build/install steps, or pass --build and --install",
-            self.name,
-            self.markers.join(" / "),
-            self.why
-        )
+    fn plan(&self, f: &RepoFiles) -> Result<Planned> {
+        f.read_override("package.json")?
+            .context("package.json cannot be read")
+            .and_then(|text| node::check(&text))
+            .map_err(|e| {
+                anyhow!(
+                    "detected a node project that cannot be built: {e:#}. Commit a \
+                     `bamix.yaml` with your own build/install steps, or pass --build and --install"
+                )
+            })?;
+        Ok(Planned {
+            plan: BuildPlan {
+                native_build_inputs: vec!["nodejs".into()],
+                build: "export npm_config_cache=\"$TMPDIR/npm-cache\" npm_config_offline=true \
+                        npm_config_update_notifier=false\n\
+                        patchShebangs --build .\n\
+                        npm run build --if-present\n\
+                        mkdir \"$TMPDIR/bamix-dist\"\n\
+                        npm pack --ignore-scripts --pack-destination \"$TMPDIR/bamix-dist\"\n"
+                    .into(),
+                // npm skips a `bin` entry whose file is missing, hence the check
+                install: "npm install --global --ignore-scripts --no-audit --no-fund \
+                          --prefix=\"$PREFIX\" \"$TMPDIR\"/bamix-dist/*.tgz\n\
+                          if [ -z \"$(ls -A \"$PREFIX/bin\" 2>/dev/null)\" ]; then echo 'no program was installed' >&2; exit 1; fi\n\
+                          patchShebangs --build \"$PREFIX/lib/node_modules\"\n"
+                    .into(),
+                ..BuildPlan::default()
+            },
+            notes: vec![],
+            hint_files: vec![],
+        })
     }
 }

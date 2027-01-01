@@ -7,6 +7,7 @@ mod cargo;
 mod files;
 mod go;
 mod hints;
+mod node;
 mod plan;
 mod providers;
 mod python;

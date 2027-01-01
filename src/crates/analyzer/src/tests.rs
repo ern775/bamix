@@ -539,3 +539,26 @@ fn project_nix_spec_is_replaced_only_by_both_steps() {
     let spec = build_spec(&fetched, &opts).unwrap();
     assert!(spec.project_nix.is_none() && spec.nixpkgs.is_some());
 }
+
+#[test]
+fn node_plan_needs_a_program_and_no_packages() {
+    let ok = r#"{"bin":{"a":"a.js"},"devDependencies":{"tap":"1"},"scripts":{"test":"tap"}}"#;
+    let a = analyze(&[("package.json", ok), ("Makefile", "all:\n")]).unwrap();
+    assert_eq!(a.provider, "node");
+    assert_eq!(a.plan.native_build_inputs, vec!["nodejs"]);
+
+    for (package, why) in [
+        (r#"{"bin":"a.js","dependencies":{"b":"1"}}"#, "dependencies"),
+        (
+            r#"{"bin":"a.js","devDependencies":{"b":"1"},"scripts":{"build":"b"}}"#,
+            "devDependencies",
+        ),
+        (r#"{"bin":"a.js","workspaces":["p/*"]}"#, "workspaces"),
+        (r#"{"name":"a"}"#, "no program"),
+    ] {
+        let err = analyze(&[("package.json", package)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{err}");
+    }
+}
