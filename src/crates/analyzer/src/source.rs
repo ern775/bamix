@@ -76,6 +76,17 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> JoinHandle<Vec<u8>> {
     })
 }
 
+#[derive(Debug)]
+struct TimedOut(String);
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TimedOut {}
+
 /// Runs `cmd` in its own process group and returns its stdout. On timeout the whole group is
 /// killed, because git starts helper processes (`git-remote-https`) that would otherwise
 /// keep running.
@@ -100,7 +111,8 @@ pub(crate) fn run(cmd: &mut Command, what: &str, timeout: Duration) -> Result<St
             // SAFETY: plain syscall on the group id `process_group(0)` gave the child.
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
             let _ = child.wait();
-            bail!("{what} timed out after {}s", timeout.as_secs());
+            let secs = timeout.as_secs();
+            return Err(TimedOut(format!("{what} timed out after {secs}s")).into());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -189,7 +201,11 @@ pub fn fetch_checkout(opts: &FetchOptions, url: &str, rev: &str, dest: &Path) ->
         "git fetch",
         t,
     );
-    if shallow.is_err() {
+    if let Err(e) = shallow {
+        // a link too slow for one commit would only be slower with the whole history
+        if e.is::<TimedOut>() {
+            return Err(e);
+        }
         run(
             git(opts).args([
                 "-C",
@@ -480,7 +496,7 @@ mod tests {
             Duration::from_millis(300),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(err.is::<TimedOut>(), "{err}");
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
