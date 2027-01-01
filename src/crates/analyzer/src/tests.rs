@@ -587,3 +587,9 @@ fn node_dependencies_are_vendored_from_the_lock_file() {
     assert!(a.plan.node_vendor);
     assert!(a.plan.build.contains("${nodeDevPackages:-}"));
 }
+
+#[test]
+fn node_requirements_do_not_need_a_program() {
+    let needs = crate::node::requirements(r#"{"dependencies":{"b":"1"}}"#).unwrap();
+    assert!(needs.vendor && !needs.program);
+}

@@ -391,6 +391,9 @@ impl Provider for Node {
             .context("package.json cannot be read")
             .and_then(|text| node::requirements(&text))
             .and_then(|needs| {
+                if !needs.program {
+                    bail!("package.json names no program (`bin`)");
+                }
                 if needs.vendor && !f.has("package-lock.json") {
                     bail!("it has dependencies but no package-lock.json; commit one");
                 }

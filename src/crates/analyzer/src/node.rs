@@ -31,6 +31,8 @@ pub struct Requirements {
     pub dev_dependencies: Vec<String>,
     /// Whether packages have to be fetched.
     pub vendor: bool,
+    /// Whether `package.json` names a program to install.
+    pub program: bool,
 }
 
 /// Refuses what cannot be built yet.
@@ -39,9 +41,7 @@ pub fn requirements(package_json: &str) -> Result<Requirements> {
     if p.workspaces.is_some() {
         bail!("it uses workspaces, which are not supported yet");
     }
-    if p.bin.is_none() && !p.directories.is_some_and(|d| d.contains_key("bin")) {
-        bail!("package.json names no program (`bin`)");
-    }
+    let program = p.bin.is_some() || p.directories.is_some_and(|d| d.contains_key("bin"));
     let dev_dependencies: Vec<String> = if p.scripts.contains_key("build") {
         p.dev_dependencies.into_keys().collect()
     } else {
@@ -55,5 +55,6 @@ pub fn requirements(package_json: &str) -> Result<Requirements> {
         dependencies: p.dependencies.into_keys().collect(),
         dev_dependencies,
         vendor,
+        program,
     })
 }
