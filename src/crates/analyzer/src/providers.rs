@@ -391,7 +391,7 @@ impl Provider for Node {
             .context("package.json cannot be read")
             .and_then(|text| node::requirements(&text))
             .and_then(|needs| {
-                if !needs.program {
+                if !needs.program && needs.electron.is_none() {
                     bail!("package.json names no program (`bin`)");
                 }
                 if needs.vendor && !f.has("package-lock.json") {
@@ -405,9 +405,8 @@ impl Provider for Node {
                      `bamix.yaml` with your own build/install steps, or pass --build and --install"
                 )
             })?;
-        // The lock file's layout is recreated by unpacking. `package.json` loses its
-        // dependencies while packing, or `npm install` would try to fetch them.
-        let (unpack, strip, restore) = if needs.vendor {
+        // The lock file's layout is recreated by unpacking.
+        let (unpack, prune, restore) = if needs.vendor {
             (
                 "rm -rf node_modules npm-shrinkwrap.json\n\
                  mkdir node_modules\n\
@@ -423,10 +422,7 @@ impl Provider for Node {
                 "if [ -n \"${nodeDevPackages:-}\" ]; then\n  \
                  (cd \"$nodeDevPackages\" && find . -name '*.tgz') | while read -r f; do rm -rf \"${f%.tgz}\"; done\n\
                  fi\n\
-                 find node_modules -name .bin -prune -exec rm -rf {} +\n\
-                 cp package.json \"$TMPDIR/bamix-package.json\"\n\
-                 npm pkg delete dependencies optionalDependencies peerDependencies \
-                 devDependencies bundleDependencies bundledDependencies\n",
+                 find node_modules -name .bin -prune -exec rm -rf {} +\n",
                 "pkg=\"$PREFIX/lib/node_modules/$(node -p 'require(\"./package.json\").name')\"\n\
                  cp \"$TMPDIR/bamix-package.json\" \"$pkg/package.json\"\n\
                  cp -R node_modules \"$pkg/\"\n",
@@ -434,9 +430,58 @@ impl Provider for Node {
         } else {
             ("", "", "")
         };
+        let mut native_build_inputs = vec!["nodejs".to_string()];
+        let (pack, install) = match needs.electron.filter(|_| !needs.program) {
+            // An application is run from its own tree: `npm pack` would leave out
+            // ignored files, which is where build output usually is.
+            Some(electron) => {
+                native_build_inputs.push(electron);
+                (
+                    String::new(),
+                    "name=$(node -p '(require(\"./package.json\").name || \"app\").split(\"/\").pop()')\n\
+                     app=\"$PREFIX/lib/$name\"\n\
+                     mkdir -p \"$app\" \"$PREFIX/bin\"\n\
+                     cp -R . \"$app/\"\n\
+                     rm -rf \"$app/.angular\"\n\
+                     patchShebangs --build \"$app\"\n\
+                     printf '#!%s\\nexec %s %s \"$@\"\\n' \"$(command -v bash)\" \"$(command -v electron)\" \"$app\" > \"$PREFIX/bin/$name\"\n\
+                     chmod +x \"$PREFIX/bin/$name\"\n"
+                        .to_string(),
+                )
+            }
+            // `package.json` loses its dependencies while packing, or `npm install`
+            // would try to fetch them.
+            None => {
+                let (strip, copy) = if needs.vendor {
+                    (
+                        "cp package.json \"$TMPDIR/bamix-package.json\"\n\
+                         npm pkg delete dependencies optionalDependencies peerDependencies \
+                         devDependencies bundleDependencies bundledDependencies\n",
+                        restore,
+                    )
+                } else {
+                    ("", "")
+                };
+                (
+                    format!(
+                        "{strip}\
+                         mkdir \"$TMPDIR/bamix-dist\"\n\
+                         npm pack --ignore-scripts --pack-destination \"$TMPDIR/bamix-dist\"\n"
+                    ),
+                    // npm skips a `bin` entry whose file is missing, hence the check
+                    format!(
+                        "npm install --global --ignore-scripts --no-audit --no-fund \
+                         --prefix=\"$PREFIX\" \"$TMPDIR\"/bamix-dist/*.tgz\n\
+                         if [ -z \"$(ls -A \"$PREFIX/bin\" 2>/dev/null)\" ]; then echo 'no program was installed' >&2; exit 1; fi\n\
+                         {copy}\
+                         patchShebangs --build \"$PREFIX/lib/node_modules\"\n"
+                    ),
+                )
+            }
+        };
         Ok(Planned {
             plan: BuildPlan {
-                native_build_inputs: vec!["nodejs".into()],
+                native_build_inputs,
                 node_vendor: needs.vendor,
                 build: format!(
                     "export npm_config_cache=\"$TMPDIR/npm-cache\" npm_config_offline=true \
@@ -444,18 +489,10 @@ impl Provider for Node {
                      {unpack}\
                      patchShebangs --build .\n\
                      npm run build --if-present\n\
-                     {strip}\
-                     mkdir \"$TMPDIR/bamix-dist\"\n\
-                     npm pack --ignore-scripts --pack-destination \"$TMPDIR/bamix-dist\"\n"
+                     {prune}\
+                     {pack}"
                 ),
-                // npm skips a `bin` entry whose file is missing, hence the check
-                install: format!(
-                    "npm install --global --ignore-scripts --no-audit --no-fund \
-                     --prefix=\"$PREFIX\" \"$TMPDIR\"/bamix-dist/*.tgz\n\
-                     if [ -z \"$(ls -A \"$PREFIX/bin\" 2>/dev/null)\" ]; then echo 'no program was installed' >&2; exit 1; fi\n\
-                     {restore}\
-                     patchShebangs --build \"$PREFIX/lib/node_modules\"\n"
-                ),
+                install,
                 ..BuildPlan::default()
             },
             notes: vec![],

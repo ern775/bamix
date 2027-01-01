@@ -593,3 +593,17 @@ fn node_requirements_do_not_need_a_program() {
     let needs = crate::node::requirements(r#"{"dependencies":{"b":"1"}}"#).unwrap();
     assert!(needs.vendor && !needs.program);
 }
+
+#[test]
+fn electron_apps_need_no_bin() {
+    let package = r#"{"name":"a","devDependencies":{"electron":"^43.0.0"}}"#;
+    let a = analyze(&[("package.json", package)]).unwrap();
+    assert_eq!(a.plan.native_build_inputs, vec!["nodejs", "electron_43"]);
+    assert!(a.plan.install.contains("command -v electron"));
+    assert!(!a.plan.build.contains("npm pack"));
+
+    let package = r#"{"bin":"a.js","devDependencies":{"electron":"latest"}}"#;
+    let a = analyze(&[("package.json", package)]).unwrap();
+    assert_eq!(a.plan.native_build_inputs, vec!["nodejs"]);
+    assert!(a.plan.build.contains("npm pack"));
+}

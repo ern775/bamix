@@ -33,6 +33,8 @@ pub struct Requirements {
     pub vendor: bool,
     /// Whether `package.json` names a program to install.
     pub program: bool,
+    /// The nixpkgs attribute of the Electron the project asks for.
+    pub electron: Option<String>,
 }
 
 /// Refuses what cannot be built yet.
@@ -42,6 +44,11 @@ pub fn requirements(package_json: &str) -> Result<Requirements> {
         bail!("it uses workspaces, which are not supported yet");
     }
     let program = p.bin.is_some() || p.directories.is_some_and(|d| d.contains_key("bin"));
+    let electron = p
+        .dev_dependencies
+        .get("electron")
+        .or_else(|| p.dependencies.get("electron"))
+        .map(electron_attribute);
     let dev_dependencies: Vec<String> = if p.scripts.contains_key("build") {
         p.dev_dependencies.into_keys().collect()
     } else {
@@ -56,5 +63,22 @@ pub fn requirements(package_json: &str) -> Result<Requirements> {
         dev_dependencies,
         vendor,
         program,
+        electron,
     })
+}
+
+/// `electron_<major>` for a version such as `^43.0.0`, else the default `electron`.
+fn electron_attribute(version: &Value) -> String {
+    let major: String = version
+        .as_str()
+        .unwrap_or_default()
+        .trim_start_matches(['^', '~', '=', 'v'])
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    if major.is_empty() {
+        "electron".into()
+    } else {
+        format!("electron_{major}")
+    }
 }
