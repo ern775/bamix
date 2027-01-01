@@ -390,7 +390,10 @@ fn report(outcome: &BuildOutcome) {
                 f.build_secs
             ));
             for l in f.log_tail.iter().chain(&f.error) {
-                print_log(&format!("  {l}"));
+                match l.strip_prefix("error:") {
+                    Some(rest) => print_log(&format!("  \x1b[31;1merror:\x1b[0m{rest}")),
+                    None => print_log(&format!("  {l}")),
+                }
             }
             if f.error.iter().any(|l| l.contains("hash mismatch")) {
                 eprintln!(
