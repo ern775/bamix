@@ -15,7 +15,7 @@ use analyzer::{FetchOptions, SpecOptions};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use common::{JobSpec, NixpkgsPin, printable};
-use pairing::{Machines, Record, default_machines_file};
+use pairing::{Machines, Record, default_machines_file, default_source_cache};
 use tokio::sync::mpsc;
 use worker::runner::{BuildOutcome, RunOptions, run_job};
 
@@ -294,6 +294,7 @@ fn print_summary(spec: &JobSpec, fetched: Option<&analyzer::Fetched>) {
 fn fetch_options(nix_bin: &Path) -> FetchOptions {
     FetchOptions {
         nix_bin: nix_bin.to_path_buf(),
+        cache: default_source_cache().ok(),
         progress: print_step,
         ..FetchOptions::default()
     }

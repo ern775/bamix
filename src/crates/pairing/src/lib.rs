@@ -26,6 +26,10 @@ pub fn default_worker_dir() -> Result<PathBuf> {
     Ok(xdg("XDG_STATE_HOME", ".local/state")?.join("worker"))
 }
 
+pub fn default_source_cache() -> Result<PathBuf> {
+    Ok(xdg("XDG_CACHE_HOME", ".cache")?.join("git"))
+}
+
 pub fn default_machines_file() -> Result<PathBuf> {
     Ok(xdg("XDG_CONFIG_HOME", ".config")?.join("machines.json"))
 }
